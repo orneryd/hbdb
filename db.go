@@ -186,14 +186,14 @@ func checkAndSetOptions(opt *Options) error {
 	}
 
 	needCache := (opt.Compression != options.None) || (len(opt.EncryptionKey) > 0)
-	if needCache && opt.BlockCacheSize == 0 {
+	if needCache && opt.BlockCacheSize == 0 && opt.sharedReadCache == nil {
 		panic("BlockCacheSize should be set since compression/encryption are enabled")
 	}
 	return nil
 }
 
 // Open returns a new DB object.
-func Open(opt Options) (*DB, error) {
+func Open(opt Options) (_ *DB, err error) {
 	if err := checkAndSetOptions(&opt); err != nil {
 		return nil, err
 	}
@@ -274,51 +274,19 @@ func Open(opt Options) (*DB, error) {
 		}
 	}()
 
-	if opt.BlockCacheSize > 0 {
-		numInCache := opt.BlockCacheSize / int64(opt.BlockSize)
-		if numInCache == 0 {
-			// Make the value of this variable at least one since the cache requires
-			// the number of counters to be greater than zero.
-			numInCache = 1
-		}
-
-		config := ristretto.Config[[]byte, *table.Block]{
-			NumCounters: numInCache * 8,
-			MaxCost:     opt.BlockCacheSize,
-			BufferItems: 64,
-			Metrics:     true,
-			OnExit:      table.BlockEvictHandler,
-		}
-		db.blockCache, err = ristretto.NewCache[[]byte, *table.Block](&config)
-		if err != nil {
-			return nil, y.Wrap(err, "failed to create data cache")
-		}
+	if opt.sharedReadCache != nil {
+		err = opt.sharedReadCache.attach(db)
+	} else {
+		db.blockCache, db.indexCache, err = newReadCaches(opt)
+	}
+	if err != nil {
+		return nil, err
 	}
 
-	if opt.IndexCacheSize > 0 {
-		// Index size is around 5% of the table size.
-		indexSz := int64(float64(opt.MemTableSize) * 0.05)
-		numInCache := opt.IndexCacheSize / indexSz
-		if numInCache == 0 {
-			// Make the value of this variable at least one since the cache requires
-			// the number of counters to be greater than zero.
-			numInCache = 1
-		}
-
-		config := ristretto.Config[uint64, *fb.TableIndex]{
-			NumCounters: numInCache * 8,
-			MaxCost:     opt.IndexCacheSize,
-			BufferItems: 64,
-			Metrics:     true,
-		}
-		db.indexCache, err = ristretto.NewCache(&config)
-		if err != nil {
-			return nil, y.Wrap(err, "failed to create bf cache")
-		}
+	if opt.sharedReadCache == nil {
+		db.closers.cacheHealth = z.NewCloser(1)
+		go db.monitorCache(db.closers.cacheHealth)
 	}
-
-	db.closers.cacheHealth = z.NewCloser(1)
-	go db.monitorCache(db.closers.cacheHealth)
 
 	if db.opt.InMemory {
 		db.opt.SyncWrites = false
@@ -492,8 +460,13 @@ func (db *DB) cleanup() {
 	db.stopMemoryFlush()
 	db.stopCompactions()
 
-	db.blockCache.Close()
-	db.indexCache.Close()
+	if db.closers.cacheHealth != nil {
+		db.closers.cacheHealth.SignalAndWait()
+	}
+	if db.lc != nil {
+		_ = db.lc.close()
+	}
+	db.closeReadCaches()
 	if db.closers.updateSize != nil {
 		db.closers.updateSize.Signal()
 	}
@@ -536,6 +509,7 @@ func (db *DB) closeUnflushed() error {
 }
 
 // BlockCacheMetrics returns the metrics for the underlying block cache.
+// Stores using the same ReadCache return the same process-wide counters.
 func (db *DB) BlockCacheMetrics() *ristretto.Metrics {
 	if db.blockCache != nil {
 		return db.blockCache.Metrics
@@ -544,6 +518,7 @@ func (db *DB) BlockCacheMetrics() *ristretto.Metrics {
 }
 
 // IndexCacheMetrics returns the metrics for the underlying index cache.
+// Stores using the same ReadCache return the same process-wide counters.
 func (db *DB) IndexCacheMetrics() *ristretto.Metrics {
 	if db.indexCache != nil {
 		return db.indexCache.Metrics
@@ -602,7 +577,9 @@ func (db *DB) close() (err error) {
 	close(db.writeCh)
 
 	db.closers.pub.SignalAndWait()
-	db.closers.cacheHealth.Signal()
+	if db.closers.cacheHealth != nil {
+		db.closers.cacheHealth.SignalAndWait()
+	}
 
 	// Make sure that block writer is done pushing stuff into memtable!
 	// Otherwise, you will have a race condition: we are trying to flush memtables
@@ -687,8 +664,7 @@ func (db *DB) close() (err error) {
 	db.opt.Debugf("Waiting for closer")
 	db.closers.updateSize.SignalAndWait()
 	db.orc.Stop()
-	db.blockCache.Close()
-	db.indexCache.Close()
+	db.closeReadCaches()
 
 	db.threshold.close()
 
@@ -1937,8 +1913,12 @@ func (db *DB) dropAll() (func(), error) {
 	}
 	db.lc.nextFileID.Store(1)
 	db.opt.Infof("Deleted %d value log files. DropAll done.\n", num)
-	db.blockCache.Clear()
-	db.indexCache.Clear()
+	// A shared cache can still serve other databases. Retiring the tables
+	// invalidates their own cache keys, which are unique to each table open.
+	if db.opt.sharedReadCache == nil {
+		db.blockCache.Clear()
+		db.indexCache.Clear()
+	}
 	db.threshold.Clear(db.opt)
 	return resume, nil
 }
@@ -2226,7 +2206,8 @@ const (
 
 // CacheMaxCost updates the max cost of the given cache (either block or index cache).
 // The call will have an effect only if the DB was created with the cache. Otherwise it is
-// a no-op. If you pass a negative value, the function will return the current value
+// a no-op. Shared cache capacities are fixed by their owner.
+// If you pass a negative value, the function will return the current value
 // without updating it.
 func (db *DB) CacheMaxCost(cache CacheType, maxCost int64) (int64, error) {
 	if db == nil {
@@ -2242,6 +2223,10 @@ func (db *DB) CacheMaxCost(cache CacheType, maxCost int64) (int64, error) {
 		default:
 			return 0, errors.New("invalid cache type")
 		}
+	}
+
+	if db.opt.sharedReadCache != nil {
+		return 0, errors.New("shared read cache capacity is fixed by its owner")
 	}
 
 	switch cache {

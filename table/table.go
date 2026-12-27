@@ -73,6 +73,9 @@ type Options struct {
 	// Block cache is used to cache decompressed and decrypted blocks.
 	BlockCache *ristretto.Cache[[]byte, *Block]
 	IndexCache *ristretto.Cache[uint64, *fb.TableIndex]
+	// IsolateCacheKeys prevents databases sharing these caches from reusing
+	// identical SST file IDs, even after one database closes or drops its data.
+	IsolateCacheKeys bool
 
 	// ZSTDCompressionLevel is the ZSTD compression level used for compressing blocks.
 	ZSTDCompressionLevel int
@@ -98,10 +101,14 @@ type Table struct {
 	ref    atomic.Int32 // For file garbage collection
 	// Immutable SSTs need their key-family accounting decoded only once.
 	familySizes atomic.Pointer[[]FirstByteSize]
+	// Tables opened for checksum verification may never admit a block.
+	// Avoid probing their entire block index when they leave a shared cache.
+	cachedBlocks atomic.Bool
 
 	// The following are initialized once and const.
 	smallest, biggest []byte // Smallest and largest keys (with timestamps).
 	id                uint64 // file id, part of filename
+	cacheID           uint64 // process-unique table lifetime when a cache is shared
 
 	Checksum       []byte
 	CreatedAt      time.Time
@@ -160,15 +167,56 @@ func (t *Table) DecrRef() error {
 		// We can safely delete this file, because for all the current files, we always have
 		// at least one reference pointing to them.
 
-		// Delete all blocks from the cache.
-		for i := 0; i < t.offsetsLength(); i++ {
-			t.opt.BlockCache.Del(t.blockCacheKey(i))
-		}
+		t.dropCachedReads()
 		if err := t.Delete(); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// Close unmaps a table while keeping its file on disk. Shared cache entries
+// must be retired here because other databases can keep their caches alive.
+func (t *Table) Close(maxSize int64) error {
+	if t.cacheID != 0 {
+		t.dropCachedReads()
+	}
+	return t.MmapFile.Close(maxSize)
+}
+
+func (t *Table) dropCachedReads() {
+	shared := t.cacheID != 0
+	if cache := t.opt.BlockCache; cache != nil && t._cheap != nil && (!shared || t.cachedBlocks.Load()) {
+		if shared {
+			// The retiring table's reads have drained. Wait for its pending
+			// admissions, then delete only actual entries. Peers can continue
+			// using the cache while this table retires.
+			cache.Wait()
+		}
+		var scratch [12]byte
+		for i := 0; i < t.offsetsLength(); i++ {
+			key := t.blockCacheKeyInto(i, scratch[:])
+			if shared {
+				if _, present := cache.GetTTL(key); !present {
+					continue
+				}
+			}
+			cache.Del(key)
+		}
+	}
+	if shared && t.shouldDecrypt() && t.opt.IndexCache != nil {
+		t.opt.IndexCache.Del(t.indexKey())
+	}
+}
+
+var sharedCacheTableID atomic.Uint64
+
+func (t *Table) initCacheID() {
+	if t.opt.IsolateCacheKeys {
+		t.cacheID = sharedCacheTableID.Add(1)
+		// Zero is reserved for standalone cache identities.
+		y.AssertTrue(t.cacheID != 0)
+	}
 }
 
 // BlockEvictHandler is used to reuse the byte slice stored in the block on cache eviction.
@@ -306,17 +354,18 @@ func OpenTable(mf *z.MmapFile, opts Options) (*Table, error) {
 		tableSize:  int(fileInfo.Size()),
 		CreatedAt:  fileInfo.ModTime(),
 	}
+	t.initCacheID()
 	// Caller is given one reference.
 	t.ref.Store(1)
 
 	if err := t.initBiggestAndSmallest(); err != nil {
-		mf.Close(-1)
+		_ = t.Close(-1)
 		return nil, y.Wrapf(err, "failed to initialize table")
 	}
 
 	if opts.ChkMode == options.OnTableRead || opts.ChkMode == options.OnTableAndBlockRead {
 		if err := t.VerifyChecksum(); err != nil {
-			mf.Close(-1)
+			_ = t.Close(-1)
 			return nil, y.Wrapf(err, "failed to verify checksum")
 		}
 	}
@@ -338,10 +387,14 @@ func OpenInMemoryTable(data []byte, id uint64, opt *Options) (*Table, error) {
 		IsInmemory: true,
 		id:         id, // It is important that each table gets a unique ID.
 	}
+	t.initCacheID()
 	// Caller is given one reference.
 	t.ref.Store(1)
 
 	if err := t.initBiggestAndSmallest(); err != nil {
+		if t.cacheID != 0 {
+			t.dropCachedReads()
+		}
 		return nil, err
 	}
 	return t, nil
@@ -562,9 +615,10 @@ func (t *Table) readBlockWithIndex(idx int, useCache bool, scratch, spare *[]byt
 	if idx >= index.OffsetsLength() {
 		return nil, errors.New("block out of index")
 	}
+	var cacheKey []byte
 	if t.opt.BlockCache != nil {
-		key := t.blockCacheKey(idx)
-		blk, ok := t.opt.BlockCache.Get(key)
+		cacheKey = t.blockCacheKey(idx)
+		blk, ok := t.opt.BlockCache.Get(cacheKey)
 		if ok && blk != nil {
 			// Use the block only if the increment was successful. The block
 			// could get evicted from the cache between the Get() call and the
@@ -646,14 +700,15 @@ func (t *Table) readBlockWithIndex(idx int, useCache bool, scratch, spare *[]byt
 
 	blk.incrRef()
 	if useCache && t.opt.BlockCache != nil {
-		key := t.blockCacheKey(idx)
 		// incrRef should never return false here because we're calling it on a
 		// new block with ref=1.
 		y.AssertTrue(blk.incrRef())
 
 		// Decrement the block ref if we could not insert it in the cache.
-		if !t.opt.BlockCache.Set(key, blk, blk.size()) {
+		if !t.opt.BlockCache.Set(cacheKey, blk, blk.size()) {
 			blk.decrRef()
+		} else if t.cacheID != 0 && !t.cachedBlocks.Load() {
+			t.cachedBlocks.Store(true)
 		}
 		// We have added an OnReject func in our cache, which gets called in case the block is not
 		// admitted to the cache. So, every block would be accounted for.
@@ -663,19 +718,34 @@ func (t *Table) readBlockWithIndex(idx int, useCache bool, scratch, spare *[]byt
 
 // blockCacheKey is used to store blocks in the block cache.
 func (t *Table) blockCacheKey(idx int) []byte {
-	y.AssertTrue(t.id < math.MaxUint32)
-	y.AssertTrue(uint32(idx) < math.MaxUint32)
+	return t.blockCacheKeyInto(idx, nil)
+}
 
-	buf := make([]byte, 8)
-	// Assume t.ID does not overflow uint32.
-	binary.BigEndian.PutUint32(buf[:4], uint32(t.ID()))
+func (t *Table) blockCacheKeyInto(idx int, buf []byte) []byte {
+	y.AssertTrue(uint32(idx) < math.MaxUint32)
+	id := t.indexKey()
+	if id > math.MaxUint32 {
+		if len(buf) < 12 {
+			buf = make([]byte, 12)
+		}
+		binary.BigEndian.PutUint64(buf[:8], id)
+		binary.BigEndian.PutUint32(buf[8:], uint32(idx))
+		return buf[:12]
+	}
+	if len(buf) < 8 {
+		buf = make([]byte, 8)
+	}
+	binary.BigEndian.PutUint32(buf[:4], uint32(id))
 	binary.BigEndian.PutUint32(buf[4:], uint32(idx))
-	return buf
+	return buf[:8]
 }
 
 // indexKey returns the cache key for block offsets. blockOffsets
 // are stored in the index cache.
 func (t *Table) indexKey() uint64 {
+	if t.cacheID != 0 {
+		return t.cacheID
+	}
 	return t.id
 }
 

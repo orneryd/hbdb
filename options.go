@@ -73,6 +73,7 @@ type Options struct {
 	BloomFalsePositive float64
 	BlockCacheSize     int64
 	IndexCacheSize     int64
+	sharedReadCache    *ReadCache
 
 	NumLevelZeroTables      int
 	NumLevelZeroTablesStall int
@@ -214,6 +215,7 @@ func buildTableOptions(db *DB) table.Options {
 		ZSTDCompressionLevel: opt.ZSTDCompressionLevel,
 		BlockCache:           db.blockCache,
 		IndexCache:           db.indexCache,
+		IsolateCacheKeys:     opt.sharedReadCache != nil,
 		DataKey:              dk,
 	}
 }
@@ -702,6 +704,14 @@ func (opt Options) WithVerifyValueChecksum(val bool) Options {
 // The default value of VerifyValueChecksum is options.NoVerification.
 func (opt Options) WithChecksumVerificationMode(cvMode options.ChecksumVerificationMode) Options {
 	opt.ChecksumVerificationMode = cvMode
+	return opt
+}
+
+// WithSharedReadCache attaches SST cache reads to a shared owner. The owner's
+// capacities take precedence over this database's individual settings. Pass nil
+// to use standalone caches.
+func (opt Options) WithSharedReadCache(cache *ReadCache) Options {
+	opt.sharedReadCache = cache
 	return opt
 }
 

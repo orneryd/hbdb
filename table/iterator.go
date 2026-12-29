@@ -196,6 +196,45 @@ func (itr *Iterator) releaseBlockBuffers() {
 	itr.privateBlock = nil
 }
 
+// PointReader reuses a seek cursor across sequential point lookups. Its zero
+// value is ready to use, and it holds no table or block between calls.
+type PointReader struct {
+	cursor Iterator
+}
+
+// ReadValue copies the first matching record at or below the key's timestamp
+// when it is newer than after. The caller keeps the table live for the call.
+// When dst is supplied, the returned value belongs to that scratch buffer.
+func (r *PointReader) ReadValue(t *Table, key []byte, after uint64, dst *[]byte) (value y.ValueStruct) {
+	it := &r.cursor
+	it.t = t
+	defer func() {
+		// Only the iterator's owned key can be reused after dropping the block.
+		ownedKey := it.bi.key
+		it.releaseBlockBuffers()
+		*it = Iterator{}
+		if cap(ownedKey) <= 4096 {
+			it.bi.key = ownedKey[:0]
+		}
+	}()
+	it.Seek(key)
+	if !it.Valid() || !y.SameKey(key, it.Key()) {
+		return value
+	}
+	version := y.ParseTs(it.Key())
+	if version <= after {
+		return value
+	}
+	if dst == nil {
+		value = it.ValueCopy()
+	} else {
+		value = it.ValueCopyInto(*dst)
+		*dst = value.Value
+	}
+	value.Version = version
+	return value
+}
+
 func (itr *Iterator) reset() {
 	itr.bpos = 0
 	itr.err = nil

@@ -1787,6 +1787,7 @@ func (s *levelsController) close() error {
 type pointSSTScratch struct {
 	candidate []byte
 	winner    []byte
+	reader    table.PointReader
 }
 
 // get searches for a given key in all the levels of the LSM tree. It returns
@@ -1803,6 +1804,11 @@ func (s *levelsController) get(key []byte, maxVs y.ValueStruct, startLevel int, 
 	// parallelize this, we will need to call the h.RLock() function by increasing order of level
 	// number.)
 	version := y.ParseTs(key)
+	var localReader table.PointReader
+	reader := &localReader
+	if scratch != nil {
+		reader = &scratch.reader
+	}
 	for _, h := range s.levels {
 		// Ignore all levels below startLevel. This is useful for GC when L0 is kept in memory.
 		if h.level < startLevel {
@@ -1812,7 +1818,7 @@ func (s *levelsController) get(key []byte, maxVs y.ValueStruct, startLevel int, 
 		if scratch != nil {
 			candidate = &scratch.candidate
 		}
-		vs, err := h.get(key, candidate) // Calls h.RLock() and h.RUnlock().
+		vs, err := h.get(key, reader, candidate)
 		if err != nil {
 			return y.ValueStruct{}, y.Wrapf(err, "get key: %q", string(key))
 		}

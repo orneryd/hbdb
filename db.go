@@ -1161,7 +1161,7 @@ func buildL0Table(iter y.Iterator, dropPrefixes [][]byte, bopts table.Options) *
 
 	b := table.NewTableBuilder(bopts)
 	for iter.Rewind(); iter.Valid(); iter.Next() {
-		if len(dropPrefixes) > 0 && hasAnyPrefixes(iter.Key(), dropPrefixes) {
+		if len(dropPrefixes) > 0 && hasAnyPrefixes(y.ParseKey(iter.Key()), dropPrefixes) {
 			continue
 		}
 		vs := iter.Value()
@@ -1527,7 +1527,7 @@ func (db *DB) EstimateSize(prefix []byte) (uint64, uint64) {
 	var onDiskSize, uncompressedSize uint64
 	tables := db.Tables()
 	for _, ti := range tables {
-		if bytes.HasPrefix(ti.Left, prefix) && bytes.HasPrefix(ti.Right, prefix) {
+		if boundsShareUserPrefix(ti.Left, ti.Right, prefix) {
 			onDiskSize += uint64(ti.OnDiskSize)
 			uncompressedSize += uint64(ti.UncompressedSize)
 		}
@@ -1955,28 +1955,44 @@ func (db *DB) DropPrefix(prefixes ...[]byte) error {
 	}
 	// Block all foreign interactions with memory tables.
 	db.lock.Lock()
-	defer db.lock.Unlock()
+	var retired []*memTable
+	var unused *memTable
+	defer func() {
+		db.lock.Unlock()
+		for _, mt := range retired {
+			mt.DecrRef()
+		}
+		if unused != nil {
+			unused.DecrRef()
+		}
+	}()
 
-	db.imm = append(db.imm, db.mt)
-	for _, memtable := range db.imm {
-		if memtable.sl.Empty() {
-			memtable.DecrRef()
-			continue
-		}
-		db.opt.Debugf("Flushing memtable")
-		if err := db.handleMemTableFlush(memtable, filtered); err != nil {
-			db.opt.Errorf("While trying to flush memtable: %v", err)
-			return err
-		}
-		memtable.DecrRef()
-	}
-	db.stopCompactions()
-	defer db.startCompactions()
-	db.imm = db.imm[:0]
-	db.mt, err = db.newMemTable()
+	// Allocate before changing ownership. An SST or new WAL failure must
+	// leave the active table accessible to readers and the resumed writer.
+	unused, err = db.newMemTable()
 	if err != nil {
 		return y.Wrapf(err, "cannot create new mem table")
 	}
+	for len(db.imm) > 0 {
+		mt := db.imm[0]
+		if !mt.sl.Empty() {
+			if err := db.handleMemTableFlush(mt, nil); err != nil {
+				return err
+			}
+		}
+		retired = append(retired, mt)
+		db.imm[0] = nil
+		db.imm = db.imm[1:]
+	}
+	if !db.mt.sl.Empty() {
+		if err := db.handleMemTableFlush(db.mt, nil); err != nil {
+			return err
+		}
+	}
+	retired = append(retired, db.mt)
+	db.mt, unused = unused, nil
+	db.stopCompactions()
+	defer db.startCompactions()
 
 	// Drop prefixes from the levels.
 	if err := db.lc.dropPrefixes(filtered); err != nil {
@@ -1992,6 +2008,7 @@ func (db *DB) filterPrefixesToDrop(prefixes [][]byte) ([][]byte, error) {
 		err := db.View(func(txn *Txn) error {
 			iopts := DefaultIteratorOptions
 			iopts.Prefix = prefix
+			iopts.AllVersions = true // Tombstones and expired values can hide older records to purge.
 			iopts.PrefetchValues = false
 			itr := txn.NewIterator(iopts)
 			defer itr.Close()

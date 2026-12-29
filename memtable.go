@@ -56,6 +56,7 @@ func (db *DB) openMemTables(opt Options) error {
 	}
 
 	var fids []int
+	var lastID int
 	for _, file := range files {
 		if !strings.HasSuffix(file.Name(), memFileExt) {
 			continue
@@ -65,7 +66,23 @@ func (db *DB) openMemTables(opt Options) error {
 		if err != nil {
 			return errFile(err, file.Name(), "Unable to parse log id.")
 		}
-		fids = append(fids, int(fid))
+		id := int(fid)
+		lastID = max(lastID, id)
+		info, err := file.Info()
+		if err != nil {
+			return errFile(err, file.Name(), "Unable to inspect memtable log.")
+		}
+		// A crash between truncation and removal can leave an empty retired
+		// WAL. It has no records to replay, but its ID is still occupied.
+		if info.Mode().IsRegular() && info.Size() == 0 {
+			if !db.opt.ReadOnly {
+				if err := os.Remove(filepath.Join(db.opt.Dir, file.Name())); err != nil {
+					db.opt.Warningf("Unable to remove empty memtable log %s: %v", file.Name(), err)
+				}
+			}
+			continue
+		}
+		fids = append(fids, id)
 	}
 
 	// Sort in ascending order.
@@ -90,10 +107,7 @@ func (db *DB) openMemTables(opt Options) error {
 		// These should no longer be written to. So, make them part of the imm.
 		db.imm = append(db.imm, mt)
 	}
-	if len(fids) != 0 {
-		db.nextMemFid = fids[len(fids)-1]
-	}
-	db.nextMemFid++
+	db.nextMemFid = lastID + 1
 	return nil
 }
 

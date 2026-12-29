@@ -1,4 +1,4 @@
-# Honey BadgerDB documentation
+# HBDB documentation
 
 - [Quick start and pinning the fork](../README.md#quick-start)
 - [Fork architecture, options and compatibility](../NORNIC.md)

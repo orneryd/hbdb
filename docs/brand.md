@@ -1,4 +1,4 @@
-# Honey BadgerDB brand reference
+# HBDB brand reference
 
 The supplied **Circuit Shield** is the repository mark. The two alternatives are reference material for future placements.
 
@@ -8,7 +8,7 @@ The supplied **Circuit Shield** is the repository mark. The two alternatives are
 | <img src="../images/honey-badgerdb/stripe.png" alt="Minimal honey badger face with cream stripe and amber eyes" width="160"> | **Stripe**. A front-facing head with a broad crown stripe and amber eyes. | Avatars, icons, small placements |
 | <img src="../images/honey-badgerdb/strata.png" alt="Honey badger profile with stacked gold and copper layers" width="160"> | **Strata**. A side profile with three layers that echo SST storage levels. | Horizontal lockups and slides |
 
-Use **Honey BadgerDB** for the project and **HBDB** when space is tight. Use `honey-badgerdb` for the GitHub slug. The Go package and CLI are both `badger`.
+Use **HBDB** for the project and `orneryd/hbdb` when referring to the GitHub repository. The Go package and CLI are both `badger`.
 
 Honey gold (`#FFB321`) and copper (`#C96832`) give HBDB its warm accents. Charcoal (`#171C22`) and cream (`#FFF3DA`) carry the mask and stripe. The warmth pairs with the navy in the [NornicDB mark](https://github.com/orneryd/NornicDB/blob/main/docs/assets/logos/nornicdb-logo.svg).
 

@@ -1,6 +1,6 @@
-# Honey BadgerDB architecture and options
+# HBDB architecture and options
 
-This guide describes the NornicDB working revision [`9fcda6623ecc`](https://github.com/orneryd/honey-badgerdb/commit/9fcda6623eccb11b9e3b92b1aeb9e304ff2e1589), compared with [Badger v4.9.6](https://github.com/dgraph-io/badger/tree/v4.9.6). When assessing a particular NornicDB build, use the replacement version in that build's `go.mod`. Earlier pins have different capabilities.
+This guide describes the NornicDB working revision [`9fcda6623ecc`](https://github.com/orneryd/hbdb/commit/9fcda6623eccb11b9e3b92b1aeb9e304ff2e1589), compared with [Badger v4.9.6](https://github.com/dgraph-io/badger/tree/v4.9.6). When assessing a particular NornicDB build, use the replacement version in that build's `go.mod`. Earlier pins have different capabilities.
 
 ## Storage path
 
@@ -22,7 +22,7 @@ flowchart LR
     COMPACT -. "Optional outcome callback" .-> OBS["Application metrics"]
 ```
 
-Honey BadgerDB coalesces stalled-flush notifications to the dedicated L0 worker, while the normal schedule still handles retries and lower levels. During memtable rotation, slow log sync and replacement preparation run outside the memtable list lock. The flush queue and list still publish together. SST readers reuse immutable index information during seeks, and the table builder and checksum reader retain less scratch.
+HBDB coalesces stalled-flush notifications to the dedicated L0 worker, while the normal schedule still handles retries and lower levels. During memtable rotation, slow log sync and replacement preparation run outside the memtable list lock. The flush queue and list still publish together. SST readers reuse immutable index information during seeks, and the table builder and checksum reader retain less scratch.
 
 The `DropPrefix` shortcut applies when all L0 table bounds are disjoint from the requested prefixes. A possible overlap keeps the normal compaction path, including different versions of the same logical key. When building an output table fails, inputs remain available. See [compaction](compaction.go), [level handling](levels.go), the [disjoint-L0 regression](compaction_work_test.go), and the [output-failure regression](compaction_failure_test.go).
 
@@ -65,6 +65,6 @@ See [Badger options](options.go), the [encryption guide](docs/encryption-algorit
 
 ## Compatibility and rollout
 
-- Keep importing `github.com/dgraph-io/badger/v4`. The application pins the desired Honey BadgerDB commit with a `replace` directive. For existing replacement URLs, GitHub redirects the old `orneryd/nornic-badger` repository. Use the new URL for new clones and replacement directives. [GitHub repository rename behavior](https://docs.github.com/en/repositories/creating-and-managing-repositories/renaming-a-repository)
+- Keep importing `github.com/dgraph-io/badger/v4`. The application pins the desired HBDB commit with a `replace` directive. GitHub redirects existing `orneryd/nornic-badger` and `orneryd/honey-badgerdb` URLs to `orneryd/hbdb`. Use `orneryd/hbdb` for new clones and replacement directives. [GitHub repository rename behavior](https://docs.github.com/en/repositories/creating-and-managing-repositories/renaming-a-repository)
 - Rebranding itself does not migrate data. When moving between engine revisions, keep a backup and exercise reopen, recovery and restore on a copy with your actual options. Stock Badger cannot read the fork's experimental SST codec or XChaCha data files. Disabling an option for future writes does not convert existing tables or logs. Use a compatible reader and a tested backup/restore into the target format before downgrading.
-- The existing [compaction review](https://github.com/orneryd/honey-badgerdb/pull/19) records a matched 24-table selection fixture moving from 56 to 2 allocations and from 1,304 to 216 B/op. Its disjoint-L0 fixture avoided 4,376,496 bytes of compaction output per operation. These are fixture results from that review, with SST output accounting rather than device write counters. Re-measure with your workload, codec, key distribution and durability settings.
+- The existing [compaction review](https://github.com/orneryd/hbdb/pull/19) records a matched 24-table selection fixture moving from 56 to 2 allocations and from 1,304 to 216 B/op. Its disjoint-L0 fixture avoided 4,376,496 bytes of compaction output per operation. These are fixture results from that review, with SST output accounting rather than device write counters. Re-measure with your workload, codec, key distribution and durability settings.

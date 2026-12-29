@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="images/honey-badgerdb/shield.jpg" alt="Honey BadgerDB amber circuit shield and HBDB wordmark" width="240">
+  <img src="images/honey-badgerdb/shield.jpg" alt="HBDB amber circuit shield and HBDB wordmark" width="240">
 </p>
 
-<h1 align="center">Honey BadgerDB</h1>
+<h1 align="center">HBDB</h1>
 
 <p align="center"><strong>Embedded Go storage for NornicDB and anyone else who has opinions about compaction.</strong></p>
 
@@ -13,7 +13,7 @@
   <a href="docs/brand.md">Brand reference</a>
 </p>
 
-Honey BadgerDB (HBDB) is a maintained fork of [Badger v4.9.6](https://github.com/dgraph-io/badger/tree/v4.9.6), developed for [NornicDB](https://github.com/orneryd/NornicDB). It keeps Badger's embedded key-value API, concurrent transactions, sorted iteration, and LSM tree plus value log. The fork concentrates on the work underneath the API: how much memory table reads retain, how many bytes compaction rewrites, and what happens when a write fails.
+HBDB is a maintained fork of [Badger v4.9.6](https://github.com/dgraph-io/badger/tree/v4.9.6), developed for [NornicDB](https://github.com/orneryd/NornicDB). It keeps Badger's embedded key-value API, concurrent transactions, sorted iteration, and LSM tree plus value log. The fork concentrates on the work underneath the API: how much memory table reads retain, how many bytes compaction rewrites, and what happens when a write fails.
 
 The package is still `badger`. Your imports have enough problems.
 
@@ -23,7 +23,7 @@ Use Go 1.24 or newer, as declared in [go.mod](go.mod). Start in an existing Go m
 
 ```sh
 go mod edit -require=github.com/dgraph-io/badger/v4@v4.9.6
-go mod edit -replace=github.com/dgraph-io/badger/v4=github.com/orneryd/honey-badgerdb/v4@v4.0.0-20261229060513-9fcda6623ecc
+go mod edit -replace=github.com/dgraph-io/badger/v4=github.com/orneryd/hbdb/v4@v4.0.0-20261229060513-9fcda6623ecc
 ```
 
 Save this as `main.go`, then run `go mod tidy` and `go run .`.
@@ -47,7 +47,7 @@ func run() error {
 
 	key := []byte("hello")
 	if err := db.Update(func(txn *badger.Txn) error {
-		return txn.Set(key, []byte("honey badger"))
+		return txn.Set(key, []byte("hello from HBDB"))
 	}); err != nil {
 		return err
 	}
@@ -70,20 +70,20 @@ func main() {
 }
 ```
 
-The example uses a persistent, unencrypted store and enables synchronous writes. See the [options guide](NORNIC.md#options-and-defaults) before changing storage formats. A plain `go get github.com/dgraph-io/badger/v4` selects upstream. The repository URL on the right side of the replacement selects Honey BadgerDB.
+The example uses a persistent, unencrypted store and enables synchronous writes. See the [options guide](NORNIC.md#options-and-defaults) before changing storage formats. A plain `go get github.com/dgraph-io/badger/v4` selects upstream. The repository URL on the right side of the replacement selects HBDB.
 
 To build the `badger` CLI from the same revision:
 
 ```sh
-git clone https://github.com/orneryd/honey-badgerdb.git
-cd honey-badgerdb
+git clone https://github.com/orneryd/hbdb.git
+cd hbdb
 git checkout 9fcda6623eccb11b9e3b92b1aeb9e304ff2e1589
 go install ./badger
 ```
 
 ## What changed from upstream
 
-| Area | What Honey BadgerDB adds | Activation |
+| Area | What HBDB adds | Activation |
 | --- | --- | --- |
 | Compaction and writes | Bounded builder work, less scratch and index allocation, a wake-up for a stalled Level 0 flush, and a `DropPrefix` fast path that avoids forcing a merge when L0 key bounds are disjoint. | Engine behavior |
 | Fault handling | Keeps SST inputs when compaction output fails, surfaces unreadable tables, and handles additional log-recovery and Linux disk-full cases. | Engine behavior |
@@ -93,7 +93,7 @@ go install ./badger
 | Value-range reads | A transaction-scoped callback for a bounded logical byte range, with path-specific I/O and integrity behavior. | `Item.ValueRange` |
 | Experimental codecs | Whole-block SST byte-column compression and separately framed property payloads for NornicDB experiments. | Opt-in codec or experiment flag |
 
-This table describes the pinned [NornicDB working revision](https://github.com/orneryd/honey-badgerdb/commit/9fcda6623eccb11b9e3b92b1aeb9e304ff2e1589) compared with Badger v4.9.6. See the [architecture diagrams and option details](NORNIC.md) for the read/write paths, format boundaries, and measurement scope.
+This table describes the pinned [NornicDB working revision](https://github.com/orneryd/hbdb/commit/9fcda6623eccb11b9e3b92b1aeb9e304ff2e1589) compared with Badger v4.9.6. See the [architecture diagrams and option details](NORNIC.md) for the read/write paths, format boundaries, and measurement scope.
 
 ## Documentation
 
@@ -104,4 +104,4 @@ This table describes the pinned [NornicDB working revision](https://github.com/o
 - [Upstream design](docs/design.md) and [Go API reference for the upstream surface](https://pkg.go.dev/github.com/dgraph-io/badger/v4)
 - [Troubleshooting](docs/troubleshooting.md)
 
-Honey BadgerDB retains upstream history and Apache-2.0 notices. Thanks to the Badger contributors who built the engine this fork runs on.
+HBDB retains upstream history and Apache-2.0 notices. Thanks to the Badger contributors who built the engine this fork runs on.

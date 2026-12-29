@@ -6,6 +6,7 @@
 package table
 
 import (
+	"bytes"
 	"fmt"
 	"math/rand"
 	"os"
@@ -19,6 +20,7 @@ import (
 	"github.com/dgraph-io/badger/v4/pb"
 	"github.com/dgraph-io/badger/v4/y"
 	"github.com/dgraph-io/ristretto/v2"
+	"github.com/dgraph-io/ristretto/v2/z"
 )
 
 func TestTableIndex(t *testing.T) {
@@ -128,20 +130,44 @@ func TestTableIndex(t *testing.T) {
 	}
 }
 
+// BenchmarkBuildIndex measures just the final index serialization for small and large SSTs.
+func BenchmarkBuildIndex(b *testing.B) {
+	for _, blocks := range []int{1, 64, 4096, 65536} {
+		b.Run(fmt.Sprintf("%d_blocks", blocks), func(b *testing.B) {
+			var builder Builder
+			for i := 0; i < blocks; i++ {
+				key := []byte(fmt.Sprintf("namespace-%016x", i))
+				builder.blockList = append(builder.blockList, &bblock{baseKey: key, end: 4096})
+				builder.lenOffsets += uint32((len(key)+3)&^3) + 40
+			}
+			bloom := make([]byte, blocks*8)
+			b.ReportAllocs()
+			for b.Loop() {
+				builder.onDiskSize = 0
+				builder.buildIndex(bloom)
+			}
+		})
+	}
+}
+
 func TestInvalidCompression(t *testing.T) {
 	keyPrefix := "key"
 	opts := Options{BlockSize: 4 << 10, Compression: options.ZSTD}
 	tbl := buildTestTable(t, keyPrefix, 1000, opts)
 	defer func() { require.NoError(t, tbl.DecrRef()) }()
-	mf := tbl.MmapFile
 	t.Run("with correct decompression algo", func(t *testing.T) {
-		_, err := OpenTable(mf, opts)
+		mf, err := z.OpenMmapFile(tbl.Filename(), os.O_RDWR, 0)
 		require.NoError(t, err)
+		opened, err := OpenTable(mf, opts)
+		require.NoError(t, err)
+		require.NoError(t, opened.Close(-1))
 	})
 	t.Run("with incorrect decompression algo", func(t *testing.T) {
 		// Set incorrect compression algorithm.
 		opts.Compression = options.Snappy
-		_, err := OpenTable(mf, opts)
+		mf, err := z.OpenMmapFile(tbl.Filename(), os.O_RDWR, 0)
+		require.NoError(t, err)
+		_, err = OpenTable(mf, opts)
 		require.Error(t, err)
 	})
 }
@@ -275,4 +301,51 @@ func TestEmptyBuilder(t *testing.T) {
 	defer b.Close()
 	require.Equal(t, []byte{}, b.Finish())
 
+}
+
+func TestBlockKeepsStorageThroughFooter(t *testing.T) {
+	for _, n := range []int{128, 4 << 10, (4 << 10) + padding, 64 << 10, 192 << 10} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			opts := getTestTableOptions()
+			opts.Compression = options.None
+			b := NewTableBuilder(opts)
+			defer b.Close()
+			value := bytes.Repeat([]byte("x"), n)
+			b.Add(y.KeyWithTs([]byte("first"), 1), y.ValueStruct{Value: value}, 0)
+			before := b.curBlock.data
+			oldEnd := b.curBlock.end
+			old := bytes.Clone(before[:oldEnd])
+			b.finishBlock()
+			require.Len(t, b.blockList, 1)
+			block := b.blockList[0]
+			require.Equal(t, old, block.data[:oldEnd])
+			require.Greater(t, block.end, oldEnd)
+			require.LessOrEqual(t, block.end, len(before), "the footer fits")
+			// A block that leaves more than an eighth of its buffer unused moves, but only as a whole.
+			fits := len(before) <= block.end+block.end/bufferSteps
+			require.Equal(t, fits, &before[0] == &block.data[0], "%d of %d bytes", block.end, len(before))
+		})
+	}
+}
+
+func TestRolloverFirstValueCapacity(t *testing.T) {
+	opts := getTestTableOptions()
+	opts.Compression = options.None
+	key := y.KeyWithTs([]byte("next"), 1)
+	initial := opts.BlockSize
+	overhead := int(headerSize) + len(key) + int(new(y.ValueStruct).EncodedSize())
+	for _, n := range []int{128, initial - overhead - padding, initial - overhead, initial, 64 << 10} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			b := NewTableBuilder(opts)
+			defer b.Close()
+			b.Add(y.KeyWithTs([]byte("first"), 1), y.ValueStruct{Value: make([]byte, opts.BlockSize)}, 0)
+			v := y.ValueStruct{Value: bytes.Repeat([]byte("z"), n)}
+			b.AddStaleKey(key, v, 0)
+			require.Len(t, b.blockList, 1)
+			require.Equal(t, []uint32{0}, b.curBlock.entryOffsets)
+			require.Equal(t, n+overhead, b.curBlock.end)
+			_, room := bufferClass(max(initial, n+overhead+padding))
+			require.Len(t, b.curBlock.data, room)
+		})
+	}
 }

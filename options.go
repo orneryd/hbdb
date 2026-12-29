@@ -48,6 +48,10 @@ type Options struct {
 	CompressionSelector func() options.CompressionType          `json:"-"`
 	InMemory            bool
 	MetricsEnabled      bool
+	// CompactionObserver is called once after each attempted SST compaction.
+	// The level is the source level. It runs on the compaction goroutine and
+	// should return promptly; nil disables observation.
+	CompactionObserver func(level int, duration time.Duration, err error) `json:"-"`
 	// Sets the Stream.numGo field
 	NumGoroutines int
 
@@ -69,6 +73,7 @@ type Options struct {
 	BloomFalsePositive float64
 	BlockCacheSize     int64
 	IndexCacheSize     int64
+	sharedReadCache    *ReadCache
 
 	NumLevelZeroTables      int
 	NumLevelZeroTablesStall int
@@ -85,7 +90,8 @@ type Options struct {
 	VerifyValueChecksum bool
 
 	// Encryption related options.
-	EncryptionKey                 []byte        // encryption key
+	EncryptionKey                 []byte // encryption key
+	EncryptionAlgorithm           EncryptionAlgorithm
 	EncryptionKeyRotationDuration time.Duration // key rotation duration
 
 	// BypassLockGuard will bypass the lock guard on badger. Bypassing lock
@@ -174,6 +180,7 @@ func DefaultOptions(path string) Options {
 
 		Logger:                        defaultLogger(INFO),
 		EncryptionKey:                 []byte{},
+		EncryptionAlgorithm:           EncryptionAES,
 		EncryptionKeyRotationDuration: 10 * 24 * time.Hour, // Default 10 days.
 		DetectConflicts:               true,
 		NamespaceOffset:               -1,
@@ -208,7 +215,7 @@ func buildTableOptions(db *DB) table.Options {
 		ZSTDCompressionLevel: opt.ZSTDCompressionLevel,
 		BlockCache:           db.blockCache,
 		IndexCache:           db.indexCache,
-		AllocPool:            db.allocPool,
+		IsolateCacheKeys:     opt.sharedReadCache != nil,
 		DataKey:              dk,
 	}
 }
@@ -443,6 +450,13 @@ func (opt Options) WithMetricsEnabled(val bool) Options {
 	return opt
 }
 
+// WithCompactionObserver returns a new Options value that reports completed
+// SST compaction attempts. The callback runs synchronously on a compactor.
+func (opt Options) WithCompactionObserver(observer func(level int, duration time.Duration, err error)) Options {
+	opt.CompactionObserver = observer
+	return opt
+}
+
 // WithLogger returns a new Options value with Logger set to the given value.
 //
 // Logger provides a way to configure what logger each value of badger.DB uses.
@@ -634,11 +648,19 @@ func (opt Options) WithCompactL0OnClose(val bool) Options {
 	return opt
 }
 
-// WithEncryptionKey is used to encrypt the data with AES. Type of AES is used based on the key
-// size. For example 16 bytes will use AES-128. 24 bytes will use AES-192. 32 bytes will
-// use AES-256.
+// WithEncryptionKey supplies the caller-managed master key for data-file
+// encryption. The default AES format uses AES-128, AES-192, or AES-256 for
+// 16-, 24-, or 32-byte keys respectively. XChaCha20-Poly1305 requires 32 bytes.
 func (opt Options) WithEncryptionKey(key []byte) Options {
 	opt.EncryptionKey = key
+	return opt
+}
+
+// WithEncryptionAlgorithm selects the cipher for newly written encrypted
+// tables and log records. Existing files retain the cipher in their data keys.
+// XChaCha20-Poly1305 requires a 32-byte encryption key.
+func (opt Options) WithEncryptionAlgorithm(algorithm EncryptionAlgorithm) Options {
+	opt.EncryptionAlgorithm = algorithm
 	return opt
 }
 
@@ -682,6 +704,14 @@ func (opt Options) WithVerifyValueChecksum(val bool) Options {
 // The default value of VerifyValueChecksum is options.NoVerification.
 func (opt Options) WithChecksumVerificationMode(cvMode options.ChecksumVerificationMode) Options {
 	opt.ChecksumVerificationMode = cvMode
+	return opt
+}
+
+// WithSharedReadCache attaches SST cache reads to a shared owner. The owner's
+// capacities take precedence over this database's individual settings. Pass nil
+// to use standalone caches.
+func (opt Options) WithSharedReadCache(cache *ReadCache) Options {
+	opt.sharedReadCache = cache
 	return opt
 }
 

@@ -24,8 +24,10 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 
+	"github.com/dgraph-io/badger/v4/pb"
 	"github.com/dgraph-io/badger/v4/y"
 	"github.com/dgraph-io/ristretto/v2/z"
+	"golang.org/x/crypto/chacha20poly1305"
 )
 
 // maxVlogFileSize is the maximum size of the vlog file which can be created. Vlog Offset is of
@@ -113,7 +115,17 @@ func (r *safeRead) Entry(reader io.Reader) (*Entry, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A crash can leave the preallocated memtable or value log ending in
+	// zero padding. A canonical zero header is five bytes. Its following
+	// zeros are not an authentication tag.
+	if h.klen == 0 && hlen == 5 && h == (header{}) && r.lf.entryEncryptionOverhead() != 0 {
+		return nil, r.checkLogPadding(reader, hlen)
+	}
 	if h.klen > uint32(1<<16) { // Key length must be below uint16.
+		return nil, errTruncate
+	}
+	entrySize := uint64(h.klen) + uint64(h.vlen) + uint64(r.lf.entryEncryptionOverhead())
+	if entrySize > uint64(math.MaxInt32) {
 		return nil, errTruncate
 	}
 	kl := int(h.klen)
@@ -128,7 +140,7 @@ func (r *safeRead) Entry(reader io.Reader) (*Entry, error) {
 	e := &Entry{}
 	e.offset = r.recordOffset
 	e.hlen = hlen
-	buf := make([]byte, h.klen+h.vlen)
+	buf := make([]byte, int(entrySize))
 	if _, err := io.ReadFull(tee, buf[:]); err != nil {
 		if err == io.EOF {
 			err = errTruncate
@@ -136,7 +148,9 @@ func (r *safeRead) Entry(reader io.Reader) (*Entry, error) {
 		return nil, err
 	}
 	if r.lf.encryptionEnabled() {
-		if buf, err = r.lf.decryptKV(buf[:], r.recordOffset); err != nil {
+		var headerBytes [maxHeaderSize]byte
+		encoded := h.Encode(headerBytes[:])
+		if buf, err = r.lf.decryptKV(buf, r.recordOffset, headerBytes[:encoded]); err != nil {
 			return nil, err
 		}
 	}
@@ -157,6 +171,26 @@ func (r *safeRead) Entry(reader io.Reader) (*Entry, error) {
 	e.UserMeta = h.userMeta
 	e.ExpiresAt = h.expiresAt
 	return e, nil
+}
+
+// checkLogPadding accepts EOF only if the entire suffix is empty. Treating
+// a zeroed record header alone as EOF could discard later committed records.
+func (r *safeRead) checkLogPadding(reader io.Reader, hlen int) error {
+	if r.lf.MmapFile != nil {
+		// Don't fault the entire unused mapping into the process on recovery.
+		start := int64(r.recordOffset) + int64(hlen)
+		reader = io.NewSectionReader(r.lf.Fd, start, int64(len(r.lf.Data))-start)
+	}
+	var buf, zeros [32 << 10]byte
+	for {
+		n, err := reader.Read(buf[:])
+		if !bytes.Equal(buf[:n], zeros[:n]) {
+			return fmt.Errorf("invalid XChaCha20-Poly1305 log padding")
+		}
+		if err != nil {
+			return err
+		}
+	}
 }
 
 func (vlog *valueLog) rewrite(f *logFile) error {
@@ -474,6 +508,8 @@ type valueLog struct {
 	writableLogOffset atomic.Uint32 // read by read, written by write
 	numEntriesWritten uint32
 	opt               Options
+	// Only the writer updates this after initialization or a stopped-write reset.
+	syncPending bool
 
 	garbageCh    chan struct{}
 	discardStats *discardStats
@@ -547,6 +583,7 @@ func (vlog *valueLog) createVlogFile() (*logFile, error) {
 	// done via atomics.
 	vlog.writableLogOffset.Store(vlogHeaderSize)
 	vlog.numEntriesWritten = 0
+	vlog.syncPending = vlog.opt.SyncWrites
 	vlog.filesLock.Unlock()
 
 	return lf, nil
@@ -558,26 +595,29 @@ func errFile(err error, path string, msg string) error {
 
 // init initializes the value log struct. This initialization needs to happen
 // before compactions start.
-func (vlog *valueLog) init(db *DB) {
+func (vlog *valueLog) init(db *DB) error {
 	vlog.opt = db.opt
 	vlog.db = db
 	// We don't need to open any vlog files or collect stats for GC if DB is opened
 	// in InMemory mode. InMemory mode doesn't create any files/directories on disk.
 	if vlog.opt.InMemory {
-		return
+		return nil
 	}
 	vlog.dirPath = vlog.opt.ValueDir
 
 	if vlog.opt.ReadOnly {
-		return
+		return nil
 	}
 
 	vlog.garbageCh = make(chan struct{}, 1) // Only allow one GC at a time.
 	lf, err := InitDiscardStats(vlog.opt)
-	y.Check(err)
+	if err != nil {
+		return err
+	}
 	vlog.discardStats = lf
 	// See TestPersistLFDiscardStats for purpose of statement below.
 	db.logToSyncChan(endVLogInitMsg)
+	return nil
 }
 
 func (vlog *valueLog) open(db *DB) error {
@@ -696,7 +736,9 @@ func (vlog *valueLog) sortedFids() []uint32 {
 
 type request struct {
 	// Input values
-	Entries []*Entry
+	Entries  []*Entry
+	ordered  bool
+	lsmBytes int64
 	// Output values and wait group stuff below
 	Ptrs []valuePointer
 	Wg   sync.WaitGroup
@@ -706,6 +748,8 @@ type request struct {
 
 func (req *request) reset() {
 	req.Entries = req.Entries[:0]
+	req.ordered = false
+	req.lsmBytes = 0
 	req.Ptrs = req.Ptrs[:0]
 	req.Wg = sync.WaitGroup{}
 	req.Err = nil
@@ -785,7 +829,7 @@ func (vlog *valueLog) validateWrites(reqs []*request) error {
 	vlogOffset := uint64(vlog.woffset())
 	for _, req := range reqs {
 		// calculate size of the request.
-		size := estimateRequestSize(req)
+		size := vlog.estimateRequestSize(req)
 		estimatedVlogOffset := vlogOffset + size
 		if estimatedVlogOffset > uint64(maxVlogFileSize) {
 			return fmt.Errorf("Request size offset %d is bigger than maximum offset %d",
@@ -805,16 +849,19 @@ func (vlog *valueLog) validateWrites(reqs []*request) error {
 }
 
 // estimateRequestSize returns the size that needed to be written for the given request.
-func estimateRequestSize(req *request) uint64 {
+func (vlog *valueLog) estimateRequestSize(req *request) uint64 {
 	size := uint64(0)
 	for _, e := range req.Entries {
 		size += uint64(maxHeaderSize + len(e.Key) + len(e.Value) + crc32.Size)
+		if vlog.opt.EncryptionAlgorithm == EncryptionXChaCha20Poly1305 {
+			size += uint64(chacha20poly1305.Overhead)
+		}
 	}
 	return size
 }
 
 // write is thread-unsafe by design and should not be called concurrently.
-func (vlog *valueLog) write(reqs []*request) error {
+func (vlog *valueLog) write(reqs []*request) (err error) {
 	if vlog.db.opt.InMemory {
 		return nil
 	}
@@ -830,11 +877,14 @@ func (vlog *valueLog) write(reqs []*request) error {
 	vlog.filesLock.RUnlock()
 
 	defer func() {
-		if vlog.opt.SyncWrites {
-			if err := curlf.Sync(); err != nil {
-				vlog.opt.Errorf("Error while curlf sync: %v\n", err)
-			}
+		if !vlog.syncPending {
+			return
 		}
+		if syncErr := curlf.Sync(); syncErr != nil {
+			err = errors.Join(err, y.Wrapf(syncErr, "Unable to sync value log: %q", curlf.path))
+			return
+		}
+		vlog.syncPending = false
 	}()
 
 	write := func(buf *bytes.Buffer) error {
@@ -843,7 +893,8 @@ func (vlog *valueLog) write(reqs []*request) error {
 		}
 
 		n := uint32(buf.Len())
-		endOffset := vlog.writableLogOffset.Add(n)
+		vlog.syncPending = vlog.opt.SyncWrites
+		endOffset := vlog.woffset() + n
 		// Increase the file size if we cannot accommodate this entry.
 		// [Aman] Should this be >= or just >? Doesn't make sense to extend the file if it big enough already.
 		if int(endOffset) >= len(curlf.Data) {
@@ -852,9 +903,13 @@ func (vlog *valueLog) write(reqs []*request) error {
 			}
 		}
 
+		if err := curlf.reserveThrough(int64(endOffset)); err != nil {
+			return err
+		}
 		start := int(endOffset - n)
 		y.AssertTrue(copy(curlf.Data[start:], buf.Bytes()) == int(n))
 
+		vlog.writableLogOffset.Store(endOffset)
 		curlf.size.Store(endOffset)
 		return nil
 	}
@@ -876,16 +931,22 @@ func (vlog *valueLog) write(reqs []*request) error {
 	}
 
 	buf := new(bytes.Buffer)
+	dynamicThreshold := vlog.db.threshold.valueCh != nil
 	for i := range reqs {
 		b := reqs[i]
 		b.Ptrs = b.Ptrs[:0]
 		var written, bytesWritten int
-		valueSizes := make([]int64, 0, len(b.Entries))
+		var valueSizes []int64
+		if dynamicThreshold {
+			valueSizes = make([]int64, 0, len(b.Entries))
+		}
 		for j := range b.Entries {
 			buf.Reset()
 
 			e := b.Entries[j]
-			valueSizes = append(valueSizes, int64(len(e.Value)))
+			if dynamicThreshold {
+				valueSizes = append(valueSizes, int64(len(e.Value)))
+			}
 			if e.skipVlogAndSetThreshold(vlog.db.valueThreshold()) {
 				b.Ptrs = append(b.Ptrs, valuePointer{})
 				continue
@@ -922,7 +983,9 @@ func (vlog *valueLog) write(reqs []*request) error {
 		y.NumBytesWrittenVlogAdd(vlog.opt.MetricsEnabled, int64(bytesWritten))
 
 		vlog.numEntriesWritten += uint32(written)
-		vlog.db.threshold.update(valueSizes)
+		if dynamicThreshold {
+			vlog.db.threshold.update(valueSizes)
+		}
 		// We write to disk here so that all entries that are part of the same transaction are
 		// written to the same vlog file.
 		if err := toDisk(); err != nil {
@@ -985,10 +1048,23 @@ func (vlog *valueLog) Read(vp valuePointer, _ *y.Slice) ([]byte, func(), error) 
 		}
 	}
 	var h header
-	headerLen := h.Decode(buf)
+	headerLen := 0
+	if lf.dataKey != nil && lf.dataKey.EncryptionAlgo == pb.EncryptionAlgo_xchacha20_poly1305 {
+		var decodeErr error
+		h, headerLen, decodeErr = decodeAuthenticatedLogHeader(buf)
+		if decodeErr != nil {
+			return nil, cb, decodeErr
+		}
+	} else {
+		headerLen = h.Decode(buf)
+	}
 	kv := buf[headerLen:]
 	if lf.encryptionEnabled() {
-		kv, err = lf.decryptKV(kv, vp.Offset)
+		payloadSize := uint64(h.klen) + uint64(h.vlen) + uint64(lf.entryEncryptionOverhead())
+		if payloadSize > uint64(len(kv)) {
+			return nil, cb, y.ErrEOF
+		}
+		kv, err = lf.decryptKV(kv[:payloadSize], vp.Offset, buf[:headerLen])
 		if err != nil {
 			return nil, cb, err
 		}
@@ -1147,6 +1223,13 @@ type vlogThreshold struct {
 }
 
 func initVlogThreshold(opt *Options) *vlogThreshold {
+	lt := &vlogThreshold{logger: opt.Logger, percentile: opt.VLogPercentile}
+	lt.valueThreshold.Store(opt.ValueThreshold)
+	// Zero percentile means the configured threshold is fixed. The histogram
+	// would always return its initial lower bound, regardless of the writes.
+	if opt.VLogPercentile == 0 {
+		return lt
+	}
 	getBounds := func() []float64 {
 		mxbd := opt.maxValueThreshold
 		mnbd := float64(opt.ValueThreshold)
@@ -1167,21 +1250,18 @@ func initVlogThreshold(opt *Options) *vlogThreshold {
 		}
 		return bounds
 	}
-	lt := &vlogThreshold{
-		logger:     opt.Logger,
-		percentile: opt.VLogPercentile,
-		valueCh:    make(chan []int64, 1000),
-		clearCh:    make(chan bool, 1),
-		closer:     z.NewCloser(1),
-		vlMetrics:  z.NewHistogramData(getBounds()),
-	}
-	lt.valueThreshold.Store(opt.ValueThreshold)
+	lt.valueCh = make(chan []int64, 1000)
+	lt.clearCh = make(chan bool, 1)
+	lt.closer = z.NewCloser(1)
+	lt.vlMetrics = z.NewHistogramData(getBounds())
 	return lt
 }
 
 func (v *vlogThreshold) Clear(opt Options) {
 	v.valueThreshold.Store(opt.ValueThreshold)
-	v.clearCh <- true
+	if v.clearCh != nil {
+		v.clearCh <- true
+	}
 }
 
 func (v *vlogThreshold) update(sizes []int64) {
@@ -1189,7 +1269,9 @@ func (v *vlogThreshold) update(sizes []int64) {
 }
 
 func (v *vlogThreshold) close() {
-	v.closer.SignalAndWait()
+	if v.closer != nil {
+		v.closer.SignalAndWait()
+	}
 }
 
 func (v *vlogThreshold) listenForValueThresholdUpdate() {

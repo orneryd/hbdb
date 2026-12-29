@@ -1,20 +1,14 @@
-# Badger
+# Honey BadgerDB documentation
 
-## What is Badger?
+- [Quick start and pinning the fork](../README.md#quick-start)
+- [Fork architecture, options and compatibility](../NORNIC.md)
+- [Live data-file encryption in the fork](encryption-algorithms.md)
+- [Experimental property codecs](../experimental/nornic/README.md)
 
-BadgerDB is an embeddable, persistent, and fast key-value (KV) database written in pure Go. It is
-the underlying database for [Dgraph](https://github.com/dgraph-io/dgraph), a fast, distributed graph
-database. It is meant to be an efficient alternative to non-Go-based key-value stores like RocksDB.
+## Upstream Badger guides
 
-## Changelog
-
-We keep the [repo Changelog](https://github.com/dgraph-io/badger/blob/main/CHANGELOG.md) up to date
-with each release.
-
-[Quickstart](quickstart.md)
-
-[Design](design.md)
-
-[Encryption at rest](encryption-at-rest.md)
-
-[Troubleshooting](troubleshooting.md)
+- [Transactions, iterators and backups](quickstart.md)
+- [Storage design](design.md)
+- [Upstream encryption at rest](encryption-at-rest.md)
+- [Troubleshooting](troubleshooting.md)
+- [Upstream changelog](https://github.com/dgraph-io/badger/blob/v4.9.6/CHANGELOG.md)

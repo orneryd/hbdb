@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -32,6 +33,7 @@ import (
 	"github.com/dgraph-io/badger/v4/y"
 	"github.com/dgraph-io/ristretto/v2"
 	"github.com/dgraph-io/ristretto/v2/z"
+	"golang.org/x/crypto/chacha20poly1305"
 )
 
 const fileSuffix = ".sst"
@@ -71,8 +73,9 @@ type Options struct {
 	// Block cache is used to cache decompressed and decrypted blocks.
 	BlockCache *ristretto.Cache[[]byte, *Block]
 	IndexCache *ristretto.Cache[uint64, *fb.TableIndex]
-
-	AllocPool *z.AllocatorPool
+	// IsolateCacheKeys prevents databases sharing these caches from reusing
+	// identical SST file IDs, even after one database closes or drops its data.
+	IsolateCacheKeys bool
 
 	// ZSTDCompressionLevel is the ZSTD compression level used for compressing blocks.
 	ZSTDCompressionLevel int
@@ -96,10 +99,16 @@ type Table struct {
 	_index *fb.TableIndex // Nil if encryption is enabled. Use fetchIndex to access.
 	_cheap *cheapIndex
 	ref    atomic.Int32 // For file garbage collection
+	// Immutable SSTs need their key-family accounting decoded only once.
+	familySizes atomic.Pointer[[]FirstByteSize]
+	// Tables opened for checksum verification may never admit a block.
+	// Avoid probing their entire block index when they leave a shared cache.
+	cachedBlocks atomic.Bool
 
 	// The following are initialized once and const.
 	smallest, biggest []byte // Smallest and largest keys (with timestamps).
 	id                uint64 // file id, part of filename
+	cacheID           uint64 // process-unique table lifetime when a cache is shared
 
 	Checksum       []byte
 	CreatedAt      time.Time
@@ -109,6 +118,7 @@ type Table struct {
 
 	IsInmemory bool // Set to true if the table is on level 0 and opened in memory.
 	opt        *Options
+	aes        tableAES
 }
 
 type cheapIndex struct {
@@ -116,6 +126,7 @@ type cheapIndex struct {
 	KeyCount          uint32
 	UncompressedSize  uint32
 	OnDiskSize        uint32
+	StaleDataSize     uint32
 	BloomFilterLength int
 	OffsetsLength     int
 }
@@ -158,15 +169,56 @@ func (t *Table) DecrRef() error {
 		// We can safely delete this file, because for all the current files, we always have
 		// at least one reference pointing to them.
 
-		// Delete all blocks from the cache.
-		for i := 0; i < t.offsetsLength(); i++ {
-			t.opt.BlockCache.Del(t.blockCacheKey(i))
-		}
+		t.dropCachedReads()
 		if err := t.Delete(); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// Close unmaps a table while keeping its file on disk. Shared cache entries
+// must be retired here because other databases can keep their caches alive.
+func (t *Table) Close(maxSize int64) error {
+	if t.cacheID != 0 {
+		t.dropCachedReads()
+	}
+	return t.MmapFile.Close(maxSize)
+}
+
+func (t *Table) dropCachedReads() {
+	shared := t.cacheID != 0
+	if cache := t.opt.BlockCache; cache != nil && t._cheap != nil && (!shared || t.cachedBlocks.Load()) {
+		if shared {
+			// The retiring table's reads have drained. Wait for its pending
+			// admissions, then delete only actual entries. Peers can continue
+			// using the cache while this table retires.
+			cache.Wait()
+		}
+		var scratch [12]byte
+		for i := 0; i < t.offsetsLength(); i++ {
+			key := t.blockCacheKeyInto(i, scratch[:])
+			if shared {
+				if _, present := cache.GetTTL(key); !present {
+					continue
+				}
+			}
+			cache.Del(key)
+		}
+	}
+	if shared && t.shouldDecrypt() && t.opt.IndexCache != nil {
+		t.opt.IndexCache.Del(t.indexKey())
+	}
+}
+
+var sharedCacheTableID atomic.Uint64
+
+func (t *Table) initCacheID() {
+	if t.opt.IsolateCacheKeys {
+		t.cacheID = sharedCacheTableID.Add(1)
+		// Zero is reserved for standalone cache identities.
+		y.AssertTrue(t.cacheID != 0)
+	}
 }
 
 // BlockEvictHandler is used to reuse the byte slice stored in the block on cache eviction.
@@ -181,7 +233,8 @@ type Block struct {
 	entriesIndexStart int      // start index of entryOffsets list
 	entryOffsets      []uint32 // used to binary search an entry in the block.
 	chkLen            int      // checksum length.
-	freeMe            bool     // used to determine if the blocked should be reused.
+	freeMe            bool     // data is allocator-owned, rather than a view of mapped bytes.
+	private           bool     // metadata may be retained by a single uncached reader.
 	ref               atomic.Int32
 }
 
@@ -195,12 +248,8 @@ func (b *Block) incrRef() bool {
 		// reached zero first, because if it did, then we should absolutely not
 		// use this block.
 		ref := b.ref.Load()
-		// The ref would not be equal to 0 unless the existing
-		// block get evicted before this line. If the ref is zero, it means that
-		// the block is already added the the blockPool and cannot be used
-		// anymore. The ref of a new block is 1 so the following condition will
-		// be true only if the block got reused before we could increment its
-		// ref.
+		// A zero ref means this cache entry lost its last reference
+		// before we could acquire one.
 		if ref == 0 {
 			return false
 		}
@@ -212,25 +261,39 @@ func (b *Block) incrRef() bool {
 		}
 	}
 }
+
+// Bound the two temporary buffers that a sequential iterator can reuse.
+const maxIteratorBlockBuffer = 128 << 10
+
 func (b *Block) decrRef() {
+	b.release(false)
+}
+
+// release transfers owned bytes only on the last reference of a retiring block.
+func (b *Block) release(recycle bool) []byte {
 	if b == nil {
-		return
+		return nil
 	}
 
-	// Insert the []byte into pool only if the block is reusable. When a block
-	// is reusable a new []byte is used for decompression and this []byte can
-	// be reused.
-	// In case of an uncompressed block, the []byte is a reference to the
-	// table.mmap []byte slice. Any attempt to write data to the mmap []byte
-	// will lead to SEGFAULT.
+	// An uncompressed block can reference the mmap. Only the last owner of
+	// an allocator-backed block may transfer or free its storage.
 	if b.ref.Add(-1) == 0 {
-		if b.freeMe {
-			z.Free(b.data)
-		}
 		NumBlocks.Add(-1)
-		// blockPool.Put(&b.data)
+		data := b.data
+		if b.private {
+			// A cache hit can leave the descriptor idle for the rest of the
+			// scan. Drop all views into the retired block before reusing it.
+			b.data, b.checksum, b.entryOffsets = nil, nil, nil
+		}
+		if b.freeMe {
+			if recycle && cap(data) > 0 && cap(data) <= maxIteratorBlockBuffer {
+				return data[:cap(data)]
+			}
+			z.Free(data)
+		}
 	}
 	y.AssertTrue(b.ref.Load() >= 0)
+	return nil
 }
 func (b *Block) size() int64 {
 	return int64(3*intSize /* Size of the offset, entriesIndexStart and chkLen */ +
@@ -251,15 +314,17 @@ func CreateTable(fname string, builder *Builder) (*Table, error) {
 	if err == z.NewFile {
 		// Expected.
 	} else if err != nil {
-		return nil, y.Wrapf(err, "while creating table: %s", fname)
+		return nil, fmt.Errorf("while creating table: %s: %w", fname, err)
 	} else {
 		return nil, fmt.Errorf("file already exists: %s", fname)
 	}
 
-	written := bd.Copy(mf.Data)
-	y.AssertTrue(written == len(mf.Data))
+	if err := y.ReserveMappedSpace(mf.Fd, 0, int64(bd.Size)); err != nil {
+		return nil, errors.Join(err, mf.Delete())
+	}
+	builder.copyOut(bd, mf.Data) // Syncing and opening the file needs nothing of the builder.
 	if err := z.Msync(mf.Data); err != nil {
-		return nil, y.Wrapf(err, "while calling msync on %s", fname)
+		return nil, errors.Join(fmt.Errorf("while calling msync on %s: %w", fname, err), mf.Delete())
 	}
 	return OpenTable(mf, *builder.opts)
 }
@@ -294,16 +359,18 @@ func OpenTable(mf *z.MmapFile, opts Options) (*Table, error) {
 		tableSize:  int(fileInfo.Size()),
 		CreatedAt:  fileInfo.ModTime(),
 	}
+	t.initCacheID()
 	// Caller is given one reference.
 	t.ref.Store(1)
 
 	if err := t.initBiggestAndSmallest(); err != nil {
+		_ = t.Close(-1)
 		return nil, y.Wrapf(err, "failed to initialize table")
 	}
 
 	if opts.ChkMode == options.OnTableRead || opts.ChkMode == options.OnTableAndBlockRead {
 		if err := t.VerifyChecksum(); err != nil {
-			mf.Close(-1)
+			_ = t.Close(-1)
 			return nil, y.Wrapf(err, "failed to verify checksum")
 		}
 	}
@@ -325,10 +392,14 @@ func OpenInMemoryTable(data []byte, id uint64, opt *Options) (*Table, error) {
 		IsInmemory: true,
 		id:         id, // It is important that each table gets a unique ID.
 	}
+	t.initCacheID()
 	// Caller is given one reference.
 	t.ref.Store(1)
 
 	if err := t.initBiggestAndSmallest(); err != nil {
+		if t.cacheID != 0 {
+			t.dropCachedReads()
+		}
 		return nil, err
 	}
 	return t, nil
@@ -421,13 +492,16 @@ func (t *Table) readNoFail(off, sz int) []byte {
 // first block offset
 func (t *Table) initIndex() (*fb.BlockOffset, error) {
 	readPos := t.tableSize
+	if readPos < 8 {
+		return nil, errors.New("truncated table footer")
+	}
 
 	// Read checksum len from the last 4 bytes.
 	readPos -= 4
 	buf := t.readNoFail(readPos, 4)
 	checksumLen := int(y.BytesToU32(buf))
-	if checksumLen < 0 {
-		return nil, errors.New("checksum length less than zero. Data corrupted")
+	if checksumLen <= 0 || checksumLen > readPos-4 {
+		return nil, errors.New("invalid table checksum length")
 	}
 
 	// Read checksum.
@@ -442,6 +516,9 @@ func (t *Table) initIndex() (*fb.BlockOffset, error) {
 	readPos -= 4
 	buf = t.readNoFail(readPos, 4)
 	t.indexLen = int(y.BytesToU32(buf))
+	if t.indexLen <= 0 || t.indexLen > readPos {
+		return nil, errors.New("invalid table index length")
+	}
 
 	// Read index.
 	readPos -= t.indexLen
@@ -465,6 +542,7 @@ func (t *Table) initIndex() (*fb.BlockOffset, error) {
 		KeyCount:          index.KeyCount(),
 		UncompressedSize:  index.UncompressedSize(),
 		OnDiskSize:        index.OnDiskSize(),
+		StaleDataSize:     index.StaleDataSize(),
 		OffsetsLength:     index.OffsetsLength(),
 		BloomFilterLength: index.BloomFilterLength(),
 	}
@@ -482,7 +560,8 @@ func (t *Table) KeySplits(n int, prefix []byte) []string {
 		return nil
 	}
 
-	oLen := t.offsetsLength()
+	index := t.fetchIndex()
+	oLen := index.OffsetsLength()
 	jump := oLen / n
 	if jump == 0 {
 		jump = 1
@@ -491,10 +570,7 @@ func (t *Table) KeySplits(n int, prefix []byte) []string {
 	var bo fb.BlockOffset
 	var res []string
 	for i := 0; i < oLen; i += jump {
-		if i >= oLen {
-			i = oLen - 1
-		}
-		y.AssertTrue(t.offsets(&bo, i))
+		y.AssertTrue(index.Offsets(&bo, i))
 		if bytes.HasPrefix(bo.KeyBytes(), prefix) {
 			res = append(res, string(bo.KeyBytes()))
 		}
@@ -520,21 +596,26 @@ func (t *Table) fetchIndex() *fb.TableIndex {
 	return index
 }
 
-func (t *Table) offsets(ko *fb.BlockOffset, i int) bool {
-	return t.fetchIndex().Offsets(ko, i)
-}
-
 // block function return a new block. Each block holds a ref and the byte
 // slice stored in the block will be reused when the ref becomes zero. The
 // caller should release the block by calling block.decrRef() on it.
 func (t *Table) block(idx int, useCache bool) (*Block, error) {
+	return t.readBlockWithIndex(idx, useCache, nil, nil, nil, t.fetchIndex())
+}
+
+// readBlockWithIndex lets a full-table verifier use one pinned index image
+// throughout its scan. Ristretto can evict an encrypted index between two
+// adjacent blocks, so fetching it afresh repeatedly decrypts the same bytes.
+func (t *Table) readBlockWithIndex(idx int, useCache bool, scratch, spare *[]byte,
+	privateBlock **Block, index *fb.TableIndex) (*Block, error) {
 	y.AssertTruef(idx >= 0, "idx=%d", idx)
-	if idx >= t.offsetsLength() {
+	if idx >= index.OffsetsLength() {
 		return nil, errors.New("block out of index")
 	}
+	var cacheKey []byte
 	if t.opt.BlockCache != nil {
-		key := t.blockCacheKey(idx)
-		blk, ok := t.opt.BlockCache.Get(key)
+		cacheKey = t.blockCacheKey(idx)
+		blk, ok := t.opt.BlockCache.Get(cacheKey)
 		if ok && blk != nil {
 			// Use the block only if the increment was successful. The block
 			// could get evicted from the cache between the Get() call and the
@@ -546,8 +627,24 @@ func (t *Table) block(idx int, useCache bool) (*Block, error) {
 	}
 
 	var ko fb.BlockOffset
-	y.AssertTrue(t.offsets(&ko, idx))
-	blk := &Block{offset: int(ko.Offset())}
+	y.AssertTrue(index.Offsets(&ko, idx))
+	// Cache entries must keep their identities even after eviction because a
+	// reader may be about to acquire a reference. Reuse only an uncached
+	// descriptor owned by this iterator or checksum scan.
+	var blk *Block
+	if !useCache && privateBlock != nil {
+		if *privateBlock == nil {
+			*privateBlock = new(Block)
+		}
+		if (*privateBlock).ref.Load() == 0 {
+			blk = *privateBlock
+		}
+	}
+	if blk == nil {
+		blk = &Block{offset: int(ko.Offset())}
+	} else {
+		*blk = Block{offset: int(ko.Offset()), private: true}
+	}
 	blk.ref.Store(1)
 	defer blk.decrRef() // Deal with any errors, where blk would not be returned.
 	NumBlocks.Add(1)
@@ -561,26 +658,40 @@ func (t *Table) block(idx int, useCache bool) (*Block, error) {
 
 	if t.shouldDecrypt() {
 		// Decrypt the block if it is encrypted.
-		if blk.data, err = t.decrypt(blk.data, true); err != nil {
+		var temporary []byte
+		if scratch != nil && t.opt.Compression != options.None && len(blk.data) > 0 && len(blk.data) <= maxIteratorBlockBuffer {
+			if cap(*scratch) < len(blk.data) {
+				*scratch = make([]byte, 1<<bits.Len(uint(len(blk.data)-1)))
+			}
+			temporary = (*scratch)[:len(blk.data):len(blk.data)]
+		}
+		var decryptSpare *[]byte
+		if t.opt.Compression == options.None {
+			decryptSpare = spare
+		}
+		if blk.data, err = t.decryptInto(blk.data, temporary == nil, encryptedDataBlock, uint32(idx), temporary, decryptSpare); err != nil {
 			return nil, err
 		}
-		// blk.data is allocated via Calloc. So, do free.
-		blk.freeMe = true
+		// Decompression consumes the iterator-owned plaintext synchronously.
+		blk.freeMe = temporary == nil
 	}
 
-	if err = t.decompress(blk); err != nil {
+	if err = t.decompressInto(blk, spare); err != nil {
 		return nil, y.Wrapf(err,
 			"failed to decode compressed data in file: %s at offset: %d, len: %d",
 			t.Filename(), blk.offset, ko.Len())
 	}
 
 	// Read meta data related to block.
+	if len(blk.data) < 8 {
+		return nil, errors.New("truncated block footer")
+	}
 	readPos := len(blk.data) - 4 // First read checksum length.
 	blk.chkLen = int(y.BytesToU32(blk.data[readPos : readPos+4]))
 
 	// Checksum length greater than block size could happen if the table was compressed and
 	// it was opened with an incorrect compression algorithm (or the data was corrupted).
-	if blk.chkLen > len(blk.data) {
+	if blk.chkLen <= 0 || blk.chkLen > readPos-4 {
 		return nil, errors.New("invalid checksum length. Either the data is " +
 			"corrupted or the table options are incorrectly set")
 	}
@@ -588,37 +699,33 @@ func (t *Table) block(idx int, useCache bool) (*Block, error) {
 	// Read checksum and store it
 	readPos -= blk.chkLen
 	blk.checksum = blk.data[readPos : readPos+blk.chkLen]
-	// Move back and read numEntries in the block.
-	readPos -= 4
-	numEntries := int(y.BytesToU32(blk.data[readPos : readPos+4]))
-	entriesIndexStart := readPos - (numEntries * 4)
-	entriesIndexEnd := entriesIndexStart + numEntries*4
-
-	blk.entryOffsets = y.BytesToU32Slice(blk.data[entriesIndexStart:entriesIndexEnd])
-
-	blk.entriesIndexStart = entriesIndexStart
-
-	// Drop checksum and checksum length.
-	// The checksum is calculated for actual data + entry index + index length
-	blk.data = blk.data[:readPos+4]
-
-	// Verify checksum on if checksum verification mode is OnRead on OnStartAndRead.
+	// Verify the bytes including the offset count before using that
+	// count as a slice bound.
+	blk.data = blk.data[:readPos]
 	if t.opt.ChkMode == options.OnBlockRead || t.opt.ChkMode == options.OnTableAndBlockRead {
 		if err = blk.verifyCheckSum(); err != nil {
 			return nil, err
 		}
 	}
+	readPos -= 4
+	numEntries := int(y.BytesToU32(blk.data[readPos:]))
+	if numEntries <= 0 || numEntries > readPos/4 {
+		return nil, errors.New("invalid block entry count")
+	}
+	blk.entriesIndexStart = readPos - numEntries*4
+	blk.entryOffsets = y.BytesToU32Slice(blk.data[blk.entriesIndexStart:readPos])
 
 	blk.incrRef()
 	if useCache && t.opt.BlockCache != nil {
-		key := t.blockCacheKey(idx)
 		// incrRef should never return false here because we're calling it on a
 		// new block with ref=1.
 		y.AssertTrue(blk.incrRef())
 
 		// Decrement the block ref if we could not insert it in the cache.
-		if !t.opt.BlockCache.Set(key, blk, blk.size()) {
+		if !t.opt.BlockCache.Set(cacheKey, blk, blk.size()) {
 			blk.decrRef()
+		} else if t.cacheID != 0 && !t.cachedBlocks.Load() {
+			t.cachedBlocks.Store(true)
 		}
 		// We have added an OnReject func in our cache, which gets called in case the block is not
 		// admitted to the cache. So, every block would be accounted for.
@@ -628,19 +735,34 @@ func (t *Table) block(idx int, useCache bool) (*Block, error) {
 
 // blockCacheKey is used to store blocks in the block cache.
 func (t *Table) blockCacheKey(idx int) []byte {
-	y.AssertTrue(t.id < math.MaxUint32)
-	y.AssertTrue(uint32(idx) < math.MaxUint32)
+	return t.blockCacheKeyInto(idx, nil)
+}
 
-	buf := make([]byte, 8)
-	// Assume t.ID does not overflow uint32.
-	binary.BigEndian.PutUint32(buf[:4], uint32(t.ID()))
+func (t *Table) blockCacheKeyInto(idx int, buf []byte) []byte {
+	y.AssertTrue(uint32(idx) < math.MaxUint32)
+	id := t.indexKey()
+	if id > math.MaxUint32 {
+		if len(buf) < 12 {
+			buf = make([]byte, 12)
+		}
+		binary.BigEndian.PutUint64(buf[:8], id)
+		binary.BigEndian.PutUint32(buf[8:], uint32(idx))
+		return buf[:12]
+	}
+	if len(buf) < 8 {
+		buf = make([]byte, 8)
+	}
+	binary.BigEndian.PutUint32(buf[:4], uint32(id))
 	binary.BigEndian.PutUint32(buf[4:], uint32(idx))
-	return buf
+	return buf[:8]
 }
 
 // indexKey returns the cache key for block offsets. blockOffsets
 // are stored in the index cache.
 func (t *Table) indexKey() uint64 {
+	if t.cacheID != 0 {
+		return t.cacheID
+	}
 	return t.id
 }
 
@@ -653,7 +775,7 @@ func (t *Table) IndexSize() int {
 func (t *Table) Size() int64 { return int64(t.tableSize) }
 
 // StaleDataSize is the amount of stale data (that can be dropped by a compaction )in this SST.
-func (t *Table) StaleDataSize() uint32 { return t.fetchIndex().StaleDataSize() }
+func (t *Table) StaleDataSize() uint32 { return t.cheapIndex().StaleDataSize }
 
 // Smallest is its smallest key, or nil if there are none
 func (t *Table) Smallest() []byte { return t.smallest }
@@ -695,7 +817,7 @@ func (t *Table) readTableIndex() (*fb.TableIndex, error) {
 	var err error
 	// Decrypt the table index if it is encrypted.
 	if t.shouldDecrypt() {
-		if data, err = t.decrypt(data, false); err != nil {
+		if data, err = t.decrypt(data, false, encryptedTableIndex, tableIndexOrdinal); err != nil {
 			return nil, y.Wrapf(err,
 				"Error while decrypting table index for the table %d in readTableIndex", t.id)
 		}
@@ -707,22 +829,28 @@ func (t *Table) readTableIndex() (*fb.TableIndex, error) {
 // OpenTable() function. This function is also called inside levelsController.VerifyChecksum().
 func (t *Table) VerifyChecksum() error {
 	ti := t.fetchIndex()
+	// Table verification visits every block exactly once. Reuse the same
+	// bounded private buffers as a sequential uncached reader instead of
+	// allocating decryption and Snappy output for every block. A block
+	// still releases its bytes normally when another reader owns it.
+	var decryptScratch, blockSpare []byte
+	var privateBlock *Block
+	defer func() { z.Free(blockSpare) }()
 	for i := 0; i < ti.OffsetsLength(); i++ {
-		b, err := t.block(i, true)
-		if err != nil {
-			return y.Wrapf(err, "checksum validation failed for table: %s, block: %d, offset:%d",
-				t.Filename(), i, b.offset)
-		}
-		// We should not call incrRef here, because the block already has one ref when created.
-		defer b.decrRef()
-		// OnBlockRead or OnTableAndBlockRead, we don't need to call verify checksum
-		// on block, verification would be done while reading block itself.
-		if !(t.opt.ChkMode == options.OnBlockRead || t.opt.ChkMode == options.OnTableAndBlockRead) {
-			if err = b.verifyCheckSum(); err != nil {
-				return y.Wrapf(err,
-					"checksum validation failed for table: %s, block: %d, offset:%d",
-					t.Filename(), i, b.offset)
+		// Validation must not populate the read cache or pin an entire
+		// table of decrypted and decompressed blocks until the loop returns.
+		b, err := t.readBlockWithIndex(i, false, &decryptScratch, &blockSpare, &privateBlock, ti)
+		if err == nil {
+			if t.opt.ChkMode != options.OnBlockRead && t.opt.ChkMode != options.OnTableAndBlockRead {
+				err = b.verifyCheckSum()
 			}
+			if spare := b.release(true); spare != nil {
+				z.Free(blockSpare)
+				blockSpare = spare
+			}
+		}
+		if err != nil {
+			return y.Wrapf(err, "checksum validation failed for table: %s, block: %d", t.Filename(), i)
 		}
 	}
 	return nil
@@ -743,20 +871,88 @@ func (t *Table) KeyID() uint64 {
 	return 0
 }
 
+// EncryptionAlgorithm identifies the cipher that wrote this table.
+func (t *Table) EncryptionAlgorithm() pb.EncryptionAlgo {
+	if t.opt.DataKey == nil {
+		return pb.EncryptionAlgo_aes
+	}
+	return t.opt.DataKey.EncryptionAlgo
+}
+
+// reusesBlockBuffer reports whether the next uncached block can decode
+// directly into the last block's owned allocation.
+func (t *Table) reusesBlockBuffer() bool {
+	return t.opt.Compression == options.Snappy ||
+		(t.opt.Compression == options.None && t.shouldDecrypt())
+}
+
+func blockBuffer(spare *[]byte, size int, tag string) []byte {
+	if spare == nil || size <= 0 || len(*spare) < size {
+		return z.Calloc(size, tag)
+	}
+	dst := (*spare)[:size]
+	// Value views can be resliced within their capacity. Clear any
+	// bytes past the end that were part of the previous block.
+	clear((*spare)[size:])
+	*spare = nil
+	return dst
+}
+
 // decrypt decrypts the given data. It should be called only after checking shouldDecrypt.
-func (t *Table) decrypt(data []byte, viaCalloc bool) ([]byte, error) {
+func (t *Table) decrypt(data []byte, viaCalloc bool, kind encryptedRecordKind, ordinal uint32) ([]byte, error) {
+	return t.decryptInto(data, viaCalloc, kind, ordinal, nil, nil)
+}
+
+func (t *Table) decryptInto(data []byte, viaCalloc bool, kind encryptedRecordKind, ordinal uint32, scratch []byte, spare *[]byte) ([]byte, error) {
+	dstFor := func(size int) []byte {
+		if scratch != nil {
+			return scratch[:size:size]
+		}
+		if viaCalloc {
+			return blockBuffer(spare, size, "Table.Decrypt")
+		}
+		return make([]byte, size)
+	}
+	if t.opt.DataKey.EncryptionAlgo == pb.EncryptionAlgo_xchacha20_poly1305 {
+		if len(t.opt.DataKey.Data) != chacha20poly1305.KeySize ||
+			len(data) < chacha20poly1305.NonceSizeX+chacha20poly1305.Overhead {
+			return nil, fmt.Errorf("invalid XChaCha20-Poly1305 table block")
+		}
+		ciphertextEnd := len(data) - chacha20poly1305.NonceSizeX
+		nonce := data[ciphertextEnd:]
+		ciphertext := data[:ciphertextEnd]
+		aead, err := chacha20poly1305.NewX(t.opt.DataKey.Data)
+		if err != nil {
+			return nil, err
+		}
+		plaintextSize := len(ciphertext) - aead.Overhead()
+		dst := dstFor(plaintextSize)
+		aad := encryptedRecordAAD(kind, ordinal)
+		plaintext, err := aead.Open(dst[:0], nonce, ciphertext, aad[:])
+		if err != nil {
+			if viaCalloc {
+				z.Free(dst)
+			}
+			return nil, y.Wrapf(err, "while authenticating table block")
+		}
+		return plaintext, nil
+	}
+	if t.opt.DataKey.EncryptionAlgo != pb.EncryptionAlgo_aes {
+		return nil, fmt.Errorf("unsupported table encryption algorithm %d", t.opt.DataKey.EncryptionAlgo)
+	}
+	if len(data) < aes.BlockSize {
+		return nil, fmt.Errorf("truncated AES table block")
+	}
 	// Last BlockSize bytes of the data is the IV.
 	iv := data[len(data)-aes.BlockSize:]
 	// Rest all bytes are data.
 	data = data[:len(data)-aes.BlockSize]
 
-	var dst []byte
-	if viaCalloc {
-		dst = z.Calloc(len(data), "Table.Decrypt")
-	} else {
-		dst = make([]byte, len(data))
-	}
-	if err := y.XORBlock(dst, data, t.opt.DataKey.Data, iv); err != nil {
+	dst := dstFor(len(data))
+	if err := t.aes.xor(dst, data, t.opt.DataKey.Data, iv); err != nil {
+		if viaCalloc {
+			z.Free(dst)
+		}
 		return nil, y.Wrapf(err, "while decrypt")
 	}
 	return dst, nil
@@ -790,9 +986,10 @@ func NewFilename(id uint64, dir string) string {
 }
 
 // decompress decompresses the data stored in a block.
-func (t *Table) decompress(b *Block) error {
+func (t *Table) decompress(b *Block) error { return t.decompressInto(b, nil) }
+
+func (t *Table) decompressInto(b *Block, spare *[]byte) error {
 	var dst []byte
-	var err error
 
 	// Point to the original b.data
 	src := b.data
@@ -813,15 +1010,16 @@ func (t *Table) decompress(b *Block) error {
 		return nil
 	case options.Snappy:
 		if sz, err := snappy.DecodedLen(b.data); err == nil {
-			dst = z.Calloc(sz, "Table.Decompress")
+			dst = blockBuffer(spare, sz, "Table.Decompress")
 		} else {
 			dst = z.Calloc(len(b.data)*4, "Table.Decompress") // Take a guess.
 		}
-		b.data, err = snappy.Decode(dst, b.data)
+		decoded, err := snappy.Decode(dst, src)
 		if err != nil {
 			z.Free(dst)
 			return y.Wrap(err, "failed to decompress")
 		}
+		b.data = decoded
 	case options.ZSTD:
 		sz := int(float64(t.opt.BlockSize) * 1.2)
 		// Get frame content size from header.
@@ -830,11 +1028,12 @@ func (t *Table) decompress(b *Block) error {
 			sz = int(hdr.FrameContentSize)
 		}
 		dst = z.Calloc(sz, "Table.Decompress")
-		b.data, err = y.ZSTDDecompress(dst, b.data)
+		decoded, err := y.ZSTDDecompress(dst, src)
 		if err != nil {
 			z.Free(dst)
 			return y.Wrap(err, "failed to decompress")
 		}
+		b.data = decoded
 	default:
 		return errors.New("Unsupported compression type")
 	}

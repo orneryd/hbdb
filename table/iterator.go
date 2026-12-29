@@ -13,6 +13,7 @@ import (
 
 	"github.com/dgraph-io/badger/v4/fb"
 	"github.com/dgraph-io/badger/v4/y"
+	"github.com/dgraph-io/ristretto/v2/z"
 )
 
 type blockIterator struct {
@@ -163,10 +164,12 @@ func (itr *blockIterator) prev() {
 
 // Iterator is an iterator for a Table.
 type Iterator struct {
-	t    *Table
-	bpos int
-	bi   blockIterator
-	err  error
+	decryptScratch []byte
+	privateBlock   *Block // A descriptor that this iterator never admits to the cache.
+	t              *Table
+	bpos           int
+	bi             blockIterator
+	err            error
 
 	// Internally, Iterator is bidirectional. However, we only expose the
 	// unidirectional functionality for now.
@@ -182,8 +185,15 @@ func (t *Table) NewIterator(opt int) *Iterator {
 
 // Close closes the iterator (and it must be called).
 func (itr *Iterator) Close() error {
-	itr.bi.Close()
+	itr.releaseBlockBuffers()
 	return itr.t.DecrRef()
+}
+
+func (itr *Iterator) releaseBlockBuffers() {
+	itr.bi.Close()
+	itr.bi = blockIterator{}
+	itr.decryptScratch = nil
+	itr.privateBlock = nil
 }
 
 func (itr *Iterator) reset() {
@@ -200,6 +210,31 @@ func (itr *Iterator) useCache() bool {
 	return itr.opt&NOCACHE == 0
 }
 
+func (itr *Iterator) readBlock(idx int) (*Block, error) {
+	return itr.readBlockWithIndex(idx, nil, itr.t.fetchIndex())
+}
+
+func (itr *Iterator) readBlockWithIndex(idx int, spare *[]byte, index *fb.TableIndex) (*Block, error) {
+	if itr.useCache() {
+		return itr.t.readBlockWithIndex(idx, true, nil, nil, nil, index)
+	}
+	return itr.t.readBlockWithIndex(idx, false, &itr.decryptScratch, spare, &itr.privateBlock, index)
+}
+
+// advanceBlock is called only after sequential iteration exhausts the current block.
+func (itr *Iterator) advanceBlock() (*Block, error) {
+	if itr.useCache() || itr.bi.block == nil {
+		return itr.readBlock(itr.bpos)
+	}
+	// Transfer the exhausted block before reading its successor. A cache hit
+	// or a larger successor leaves the unused allocation for us to free.
+	spare := itr.bi.block.release(itr.t.reusesBlockBuffer())
+	itr.bi.block = nil
+	block, err := itr.readBlockWithIndex(itr.bpos, &spare, itr.t.fetchIndex())
+	z.Free(spare)
+	return block, err
+}
+
 func (itr *Iterator) seekToFirst() {
 	numBlocks := itr.t.offsetsLength()
 	if numBlocks == 0 {
@@ -207,7 +242,7 @@ func (itr *Iterator) seekToFirst() {
 		return
 	}
 	itr.bpos = 0
-	block, err := itr.t.block(itr.bpos, itr.useCache())
+	block, err := itr.readBlock(itr.bpos)
 	if err != nil {
 		itr.err = err
 		return
@@ -226,7 +261,7 @@ func (itr *Iterator) seekToLast() {
 		return
 	}
 	itr.bpos = numBlocks - 1
-	block, err := itr.t.block(itr.bpos, itr.useCache())
+	block, err := itr.readBlock(itr.bpos)
 	if err != nil {
 		itr.err = err
 		return
@@ -238,9 +273,9 @@ func (itr *Iterator) seekToLast() {
 	itr.err = itr.bi.Error()
 }
 
-func (itr *Iterator) seekHelper(blockIdx int, key []byte) {
+func (itr *Iterator) seekHelper(blockIdx int, key []byte, index *fb.TableIndex) {
 	itr.bpos = blockIdx
-	block, err := itr.t.block(blockIdx, itr.useCache())
+	block, err := itr.readBlockWithIndex(blockIdx, nil, index)
 	if err != nil {
 		itr.err = err
 		return
@@ -261,16 +296,19 @@ func (itr *Iterator) seekFrom(key []byte, whence int) {
 	case current:
 	}
 
+	// Keep one index image for the search and block read. Repeatedly
+	// fetching a rejected encrypted index would decrypt it at each probe.
+	index := itr.t.fetchIndex()
+	numBlocks := index.OffsetsLength()
 	var ko fb.BlockOffset
-	idx := sort.Search(itr.t.offsetsLength(), func(idx int) bool {
-		// Offsets should never return false since we're iterating within the OffsetsLength.
-		y.AssertTrue(itr.t.offsets(&ko, idx))
+	idx := sort.Search(numBlocks, func(idx int) bool {
+		y.AssertTrue(index.Offsets(&ko, idx))
 		return y.CompareKeys(ko.KeyBytes(), key) > 0
 	})
 	if idx == 0 {
 		// The smallest key in our table is already strictly > key. We can return that.
 		// This is like a SeekToFirst.
-		itr.seekHelper(0, key)
+		itr.seekHelper(0, key, index)
 		return
 	}
 
@@ -280,16 +318,16 @@ func (itr *Iterator) seekFrom(key []byte, whence int) {
 	// 1) Everything in block[idx-1] is strictly < key. In this case, we should go to the first
 	//    element of block[idx].
 	// 2) Some element in block[idx-1] is >= key. We should go to that element.
-	itr.seekHelper(idx-1, key)
+	itr.seekHelper(idx-1, key, index)
 	if itr.err == io.EOF {
 		// Case 1. Need to visit block[idx].
-		if idx == itr.t.offsetsLength() {
+		if idx == numBlocks {
 			// If idx == len(itr.t.blockIndex), then input key is greater than ANY element of table.
 			// There's nothing we can do. Valid() should return false as we seek to end of table.
 			return
 		}
 		// Since block[idx].smallest is > key. This is essentially a block[idx].SeekToFirst.
-		itr.seekHelper(idx, key)
+		itr.seekHelper(idx, key, index)
 	}
 	// Case 2: No need to do anything. We already did the seek in block[idx-1].
 }
@@ -317,7 +355,7 @@ func (itr *Iterator) next() {
 	}
 
 	if len(itr.bi.data) == 0 {
-		block, err := itr.t.block(itr.bpos, itr.useCache())
+		block, err := itr.advanceBlock()
 		if err != nil {
 			itr.err = err
 			return
@@ -347,7 +385,7 @@ func (itr *Iterator) prev() {
 	}
 
 	if len(itr.bi.data) == 0 {
-		block, err := itr.t.block(itr.bpos, itr.useCache())
+		block, err := itr.advanceBlock()
 		if err != nil {
 			itr.err = err
 			return
@@ -384,8 +422,12 @@ func (itr *Iterator) Value() (ret y.ValueStruct) {
 // ValueCopy copies the current value and returns it as decoded
 // ValueStruct.
 func (itr *Iterator) ValueCopy() (ret y.ValueStruct) {
-	dst := y.Copy(itr.bi.val)
-	ret.Decode(dst)
+	return itr.ValueCopyInto(nil)
+}
+
+// ValueCopyInto detaches the current value from the iterator using dst as scratch.
+func (itr *Iterator) ValueCopyInto(dst []byte) (ret y.ValueStruct) {
+	ret.Decode(y.SafeCopy(dst, itr.bi.val))
 	return
 }
 
@@ -451,6 +493,11 @@ func NewConcatIterator(tbls []*Table, opt int) *ConcatIterator {
 }
 
 func (s *ConcatIterator) setIdx(idx int) {
+	// Re-entering a child always starts with Seek or Rewind. A no-cache
+	// compaction scan needs block storage only for the active table.
+	if s.cur != nil && idx != s.idx && s.options&NOCACHE != 0 {
+		s.cur.releaseBlockBuffers()
+	}
 	s.idx = idx
 	if idx < 0 || idx >= len(s.iters) {
 		s.cur = nil

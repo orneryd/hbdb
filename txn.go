@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -237,11 +238,12 @@ func (o *oracle) doneCommit(cts uint64) {
 
 // Txn represents a Badger transaction.
 type Txn struct {
-	readTs   uint64
-	commitTs uint64
-	size     int64
-	count    int64
-	db       *DB
+	orderedWrites bool
+	readTs        uint64
+	commitTs      uint64
+	size          int64
+	count         int64
+	db            *DB
 
 	reads []uint64 // contains fingerprints of keys read.
 	// contains fingerprints of keys written. This is used for conflict detection.
@@ -431,7 +433,28 @@ func (txn *Txn) Delete(key []byte) error {
 
 // Get looks for key and returns corresponding Item.
 // If key is not found, ErrKeyNotFound is returned.
-func (txn *Txn) Get(key []byte) (item *Item, rerr error) {
+func (txn *Txn) Get(key []byte) (*Item, error) {
+	return txn.get(key, nil, nil)
+}
+
+// PointReader reuses scratch across sequential point lookups. Its zero value
+// is ready to use. A returned item and its bytes expire at the next Get call.
+// Use a separate reader per goroutine and do not retain the returned item.
+type PointReader struct {
+	item       Item
+	sstScratch pointSSTScratch
+}
+
+// Get reads at txn's snapshot using the same conflict tracking as Txn.Get.
+func (r *PointReader) Get(txn *Txn, key []byte) (*Item, error) {
+	r.item.key = nil
+	r.item.val = nil
+	r.item.txn = nil
+	r.item.status = 0
+	return txn.get(key, &r.item, &r.sstScratch)
+}
+
+func (txn *Txn) get(key []byte, item *Item, scratch *pointSSTScratch) (*Item, error) {
 	if len(key) == 0 {
 		return nil, ErrEmptyKey
 	} else if txn.discarded {
@@ -442,7 +465,9 @@ func (txn *Txn) Get(key []byte) (item *Item, rerr error) {
 		return nil, err
 	}
 
-	item = new(Item)
+	if item == nil {
+		item = new(Item)
+	}
 	if txn.update {
 		if e, has := txn.pendingWrites[string(key)]; has && bytes.Equal(key, e.Key) {
 			if isDeletedOrExpired(e.meta, e.ExpiresAt) {
@@ -464,8 +489,9 @@ func (txn *Txn) Get(key []byte) (item *Item, rerr error) {
 		txn.addReadKey(key)
 	}
 
-	seek := y.KeyWithTs(key, txn.readTs)
-	vs, err := txn.db.get(seek)
+	var seekStorage [96]byte
+	seek := y.AppendKeyWithTs(seekStorage[:0], key, txn.readTs)
+	vs, err := txn.db.getWithScratch(seek, scratch)
 	if err != nil {
 		return nil, y.Wrapf(err, "DB::Get key: %q", key)
 	}
@@ -533,25 +559,31 @@ func (txn *Txn) commitAndSend() (func() error, error) {
 	}
 
 	keepTogether := true
-	setVersion := func(e *Entry) {
+	entries := make([]*Entry, 0, len(txn.pendingWrites)+len(txn.duplicateWrites)+1)
+	collect := func(e *Entry) {
 		if e.version == 0 {
 			e.version = commitTs
 		} else {
 			keepTogether = false
 		}
+		entries = append(entries, e)
 	}
 	for _, e := range txn.pendingWrites {
-		setVersion(e)
+		collect(e)
 	}
 	// The duplicateWrites slice will be non-empty only if there are duplicate
 	// entries with different versions.
 	for _, e := range txn.duplicateWrites {
-		setVersion(e)
+		collect(e)
 	}
 
-	entries := make([]*Entry, 0, len(txn.pendingWrites)+len(txn.duplicateWrites)+1)
-
-	processEntry := func(e *Entry) {
+	// Every key in an ordered transaction gets the same timestamp. Sort
+	// the raw keys before adding that suffix so prefix keys order correctly.
+	ordered := txn.orderedWrites && keepTogether && len(entries) >= 128
+	if ordered {
+		slices.SortFunc(entries, func(a, b *Entry) int { return bytes.Compare(a.Key, b.Key) })
+	}
+	for _, e := range entries {
 		// Suffix the keys with commit ts, so the key versions are sorted in
 		// descending order of commit timestamp.
 		e.Key = y.KeyWithTs(e.Key, e.version)
@@ -563,20 +595,6 @@ func (txn *Txn) commitAndSend() (func() error, error) {
 		if keepTogether {
 			e.meta |= bitTxn
 		}
-		entries = append(entries, e)
-	}
-
-	// The following debug information is what led to determining the cause of
-	// bank txn violation bug, and it took a whole bunch of effort to narrow it
-	// down to here. So, keep this around for at least a couple of months.
-	// var b strings.Builder
-	// fmt.Fprintf(&b, "Read: %d. Commit: %d. reads: %v. writes: %v. Keys: ",
-	// 	txn.readTs, commitTs, txn.reads, txn.conflictKeys)
-	for _, e := range txn.pendingWrites {
-		processEntry(e)
-	}
-	for _, e := range txn.duplicateWrites {
-		processEntry(e)
 	}
 
 	if keepTogether {
@@ -590,7 +608,7 @@ func (txn *Txn) commitAndSend() (func() error, error) {
 		entries = append(entries, e)
 	}
 
-	req, err := txn.db.sendToWriteCh(entries)
+	req, err := txn.db.sendToWriteCh(entries, ordered)
 	if err != nil {
 		orc.doneCommit(commitTs)
 		return nil, err
@@ -727,6 +745,13 @@ func (txn *Txn) CommitWith(cb func(error)) {
 	}
 
 	go runTxnCallback(&txnCb{user: cb, commit: commitCb})
+}
+
+// EnableOrderedWrites sorts the writes of this transaction by key before
+// commit when it has a large, single-version batch. The write pipeline can
+// then reuse skiplist search positions. It is intended for bulk loading.
+func (txn *Txn) EnableOrderedWrites() {
+	txn.orderedWrites = true
 }
 
 // ReadTs returns the read timestamp of the transaction.

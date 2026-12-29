@@ -14,6 +14,7 @@ import (
 	"math"
 	"math/rand"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -34,8 +35,9 @@ type levelsController struct {
 	l0stallsMs atomic.Int64
 
 	// The following are initialized once and const.
-	levels []*levelHandler
-	kv     *DB
+	levels     []*levelHandler
+	kv         *DB
+	l0Pressure chan struct{}
 
 	cstatus compactStatus
 }
@@ -68,8 +70,9 @@ func revertToManifest(kv *DB, mf *Manifest, idMap map[uint64]struct{}) error {
 func newLevelsController(db *DB, mf *Manifest) (*levelsController, error) {
 	y.AssertTrue(db.opt.NumLevelZeroTablesStall > db.opt.NumLevelZeroTables)
 	s := &levelsController{
-		kv:     db,
-		levels: make([]*levelHandler, db.opt.MaxLevels),
+		kv:         db,
+		levels:     make([]*levelHandler, db.opt.MaxLevels),
+		l0Pressure: make(chan struct{}, 1),
 	}
 	s.cstatus.tables = make(map[uint64]struct{})
 	s.cstatus.levels = make([]*levelCompactStatus, db.opt.MaxLevels)
@@ -127,6 +130,14 @@ func newLevelsController(db *DB, mf *Manifest) (*levelsController, error) {
 				rerr = y.Wrapf(err, "Error while reading datakey")
 				return
 			}
+			if dk != nil && dk.EncryptionAlgo != tf.EncryptionAlgo {
+				rerr = fmt.Errorf("table %s encryption algorithm differs from its data key", fname)
+				return
+			}
+			if dk == nil && tf.EncryptionAlgo != pb.EncryptionAlgo_aes {
+				rerr = fmt.Errorf("unencrypted table %s declares an encryption algorithm", fname)
+				return
+			}
 			topt := buildTableOptions(db)
 			// Explicitly set Compression and DataKey based on how the table was generated.
 			topt.Compression = tf.Compression
@@ -139,13 +150,8 @@ func newLevelsController(db *DB, mf *Manifest) (*levelsController, error) {
 			}
 			t, err := table.OpenTable(mf, topt)
 			if err != nil {
-				if strings.HasPrefix(err.Error(), "CHECKSUM_MISMATCH:") {
-					db.opt.Errorf(err.Error())
-					db.opt.Errorf("Ignoring table %s", mf.Fd.Name())
-					// Do not set rerr. We will continue without this table.
-				} else {
-					rerr = y.Wrapf(err, "Opening table: %q", fname)
-				}
+				// Omitting a table would silently publish an incomplete database.
+				rerr = y.Wrapf(err, "Opening table: %q", fname)
 				return
 			}
 
@@ -265,10 +271,16 @@ func (s *levelsController) dropPrefixes(prefixes [][]byte) error {
 
 		l.RLock()
 		if l.level == 0 {
-			size := len(l.tables)
+			overlaps := false
+			for _, tbl := range l.tables {
+				if tableRangeMayContainPrefix(tbl, prefixes) {
+					overlaps = true
+					break
+				}
+			}
 			l.RUnlock()
 
-			if size > 0 {
+			if overlaps {
 				cp := compactionPriority{
 					level: 0,
 					score: 1.74,
@@ -324,7 +336,9 @@ func (s *levelsController) dropPrefixes(prefixes [][]byte) error {
 			}
 			_, span := otel.Tracer("").Start(context.TODO(), "Badger.Compaction")
 			span.SetAttributes(attribute.Int("Compaction level", l.level))
-			span.SetAttributes(attribute.String("Drop Prefixes", fmt.Sprintf("%v", prefixes)))
+			if span.IsRecording() {
+				span.SetAttributes(attribute.String("Drop Prefixes", fmt.Sprintf("%v", prefixes)))
+			}
 			cd.t.baseLevel = l.level
 			if err := s.runCompactDef(-1, l.level, cd); err != nil {
 				opt.Warningf("While running compact def: %+v. Error: %v", cd, err)
@@ -466,9 +480,19 @@ func (s *levelsController) levelTargets() targets {
 func (s *levelsController) runCompactor(id int, lc *z.Closer) {
 	defer lc.Done()
 
+	// Worker zero prioritizes L0. Let a stalled flusher prompt it without
+	// waiting for the next scheduled compaction.
+	var pressure <-chan struct{}
+	if id == 0 {
+		pressure = s.l0Pressure
+	}
+	prompt := false
 	randomDelay := time.NewTimer(time.Duration(rand.Int31n(1000)) * time.Millisecond)
 	select {
 	case <-randomDelay.C:
+	case <-pressure:
+		randomDelay.Stop()
+		prompt = true
 	case <-lc.HasBeenClosed():
 		randomDelay.Stop()
 		return
@@ -485,10 +509,9 @@ func (s *levelsController) runCompactor(id int, lc *z.Closer) {
 		// If idx == -1, we didn't find L0.
 		// If idx == 0, then we don't need to do anything. L0 is already at the front.
 		if idx > 0 {
-			out := append([]compactionPriority{}, prios[idx])
-			out = append(out, prios[:idx]...)
-			out = append(out, prios[idx+1:]...)
-			return out
+			l0 := prios[idx]
+			copy(prios[1:idx+1], prios[:idx])
+			prios[0] = l0
 		}
 		return prios
 	}
@@ -507,7 +530,7 @@ func (s *levelsController) runCompactor(id int, lc *z.Closer) {
 	}
 
 	var priosBuffer []compactionPriority
-	runOnce := func() bool {
+	runOnce := func(l0Only bool) bool {
 		prios := s.pickCompactLevels(priosBuffer)
 		defer func() {
 			priosBuffer = prios
@@ -517,6 +540,9 @@ func (s *levelsController) runCompactor(id int, lc *z.Closer) {
 			prios = moveL0toFront(prios)
 		}
 		for _, p := range prios {
+			if l0Only && p.level != 0 {
+				break
+			}
 			if id == 0 && p.level == 0 {
 				// Allow worker zero to run level 0, irrespective of its adjusted score.
 			} else if p.adjusted < 1.0 {
@@ -538,6 +564,15 @@ func (s *levelsController) runCompactor(id int, lc *z.Closer) {
 		run(p)
 
 	}
+	runIfStalled := func() {
+		if s.levels[0].numTables() >= s.kv.opt.NumLevelZeroTablesStall {
+			runOnce(true)
+		}
+	}
+	if prompt {
+		runIfStalled()
+	}
+
 	count := 0
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
@@ -551,8 +586,10 @@ func (s *levelsController) runCompactor(id int, lc *z.Closer) {
 				tryLmaxToLmaxCompaction()
 				count = 0
 			} else {
-				runOnce()
+				runOnce(false)
 			}
+		case <-pressure:
+			runIfStalled()
 		case <-lc.HasBeenClosed():
 			return
 		}
@@ -666,6 +703,11 @@ func (s *levelsController) checkOverlap(tables []*table.Table, lev int) bool {
 	return false
 }
 
+type compactTableResult struct {
+	table *table.Table
+	err   error
+}
+
 // subcompact runs a single sub-compaction, iterating over the specified key-range only.
 //
 // We use splits to do a single compaction concurrently. If we have >= 3 tables
@@ -674,7 +716,7 @@ func (s *levelsController) checkOverlap(tables []*table.Table, lev int) bool {
 // concurrently, only iterating over the provided key range, generating tables.
 // This speeds up the compaction significantly.
 func (s *levelsController) subcompact(it y.Iterator, kr keyRange, cd compactDef,
-	inflightBuilders *y.Throttle, res chan<- *table.Table) {
+	inflightBuilders *y.Throttle, res chan<- compactTableResult) {
 
 	// Check overlap of the top level with the levels which are not being
 	// compacted in this compaction.
@@ -870,6 +912,11 @@ func (s *levelsController) subcompact(it y.Iterator, kr keyRange, cd compactDef,
 		if len(kr.right) > 0 && y.CompareKeys(it.Key(), kr.right) >= 0 {
 			break
 		}
+		// Reserve the slot before creating a builder, including its block
+		// buffers and workers. A producer waiting on the limit owns no builder.
+		if err := inflightBuilders.Do(); err != nil {
+			break
+		}
 
 		bopts := buildTableOptions(s.kv)
 		// Set TableSize to the target file size for that level.
@@ -879,22 +926,15 @@ func (s *levelsController) subcompact(it y.Iterator, kr keyRange, cd compactDef,
 		// This would do the iteration and add keys to builder.
 		addKeys(builder)
 
-		// It was true that it.Valid() at least once in the loop above, which means we
-		// called Add() at least once, and builder is not Empty().
 		if builder.Empty() {
-			// Cleanup builder resources:
-			builder.Finish()
 			builder.Close()
+			inflightBuilders.Done(nil)
 			continue
 		}
 		numBuilds++
-		if err := inflightBuilders.Do(); err != nil {
-			// Can't return from here, until I decrRef all the tables that I built so far.
-			break
-		}
 		go func(builder *table.Builder, fileID uint64) {
 			var err error
-			defer inflightBuilders.Done(err)
+			defer inflightBuilders.Done(nil)
 			defer builder.Close()
 
 			var tbl *table.Table
@@ -905,11 +945,9 @@ func (s *levelsController) subcompact(it y.Iterator, kr keyRange, cd compactDef,
 				tbl, err = table.CreateTable(fname, builder)
 			}
 
-			// If we couldn't build the table, return fast.
-			if err != nil {
-				return
-			}
-			res <- tbl
+			// A subsequent Throttle.Do can consume a worker error before Finish.
+			// Deliver both outcomes to the collector so no failure can be lost.
+			res <- compactTableResult{table: tbl, err: err}
 		}(builder, s.reserveFileID())
 	}
 	s.kv.vlog.updateDiscardStats(discardStats)
@@ -939,10 +977,16 @@ func (s *levelsController) compactBuildTables(
 		}
 		return true
 	}
-	var valid []*table.Table
-	for _, table := range botTables {
-		if keepTable(table) {
-			valid = append(valid, table)
+	valid := botTables
+	for i, tbl := range botTables {
+		if !keepTable(tbl) {
+			valid = slices.Clone(botTables[:i])
+			for _, rest := range botTables[i+1:] {
+				if keepTable(rest) {
+					valid = append(valid, rest)
+				}
+			}
+			break
 		}
 	}
 
@@ -960,14 +1004,18 @@ func (s *levelsController) compactBuildTables(
 		return append(iters, table.NewConcatIterator(valid, table.NOCACHE))
 	}
 
-	res := make(chan *table.Table, 3)
+	res := make(chan compactTableResult, 3)
 	inflightBuilders := y.NewThrottle(8 + len(cd.splits))
-	for _, kr := range cd.splits {
-		// Initiate Do here so we can register the goroutines for buildTables too.
+	// Reserve every split's slot before starting producers. Otherwise a
+	// producer could fill the result buffer and hold the slot needed to start
+	// the last split, before the collector has started.
+	for range cd.splits {
 		if err := inflightBuilders.Do(); err != nil {
 			s.kv.opt.Errorf("cannot start subcompaction: %+v", err)
 			return nil, nil, err
 		}
+	}
+	for _, kr := range cd.splits {
 		go func(kr keyRange) {
 			defer inflightBuilders.Done(nil)
 			it := table.NewMergeIterator(newIterator(), false)
@@ -977,12 +1025,20 @@ func (s *levelsController) compactBuildTables(
 	}
 
 	var newTables []*table.Table
+	var buildErr error
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		for t := range res {
-			newTables = append(newTables, t)
+		for result := range res {
+			if result.err != nil {
+				if buildErr == nil {
+					buildErr = result.err
+				}
+				continue
+			}
+			// Keep draining successful siblings for cleanup even after a failure.
+			newTables = append(newTables, result.table)
 		}
 	}()
 
@@ -990,6 +1046,9 @@ func (s *levelsController) compactBuildTables(
 	err := inflightBuilders.Finish()
 	close(res)
 	wg.Wait() // Wait for all tables to be picked up.
+	if err == nil {
+		err = buildErr
+	}
 
 	if err == nil {
 		// Ensure created files' directory entries are visible.  We don't mind the extra latency
@@ -1015,7 +1074,7 @@ func buildChangeSet(cd *compactDef, newTables []*table.Table) pb.ManifestChangeS
 	changes := []*pb.ManifestChange{}
 	for _, table := range newTables {
 		changes = append(changes,
-			newCreateChange(table.ID(), cd.nextLevel.level, table.KeyID(), table.CompressionType()))
+			newCreateChange(table.ID(), cd.nextLevel.level, table.KeyID(), table.CompressionType(), table.EncryptionAlgorithm()))
 	}
 	for _, table := range cd.top {
 		// Add a delete change only if the table is not in memory.
@@ -1074,6 +1133,19 @@ func containsAnyPrefixes(table *table.Table, listOfPrefixes [][]byte) bool {
 		}
 	}
 
+	return false
+}
+
+// tableRangeMayContainPrefix rejects disjoint ranges using just the SST's
+// logical key bounds. A range with a hole may still report overlap.
+func tableRangeMayContainPrefix(tbl *table.Table, prefixes [][]byte) bool {
+	first, last := y.ParseKey(tbl.Smallest()), y.ParseKey(tbl.Biggest())
+	for _, prefix := range prefixes {
+		if bytes.Compare(last, prefix) >= 0 &&
+			(bytes.Compare(first, prefix) <= 0 || bytes.HasPrefix(first, prefix)) {
+			return true
+		}
+	}
 	return false
 }
 
@@ -1254,27 +1326,34 @@ func (s *levelsController) fillTablesL0ToLbase(cd *compactDef) bool {
 		return false
 	}
 
-	var out []*table.Table
 	if len(cd.dropPrefixes) > 0 {
 		// Use all tables if drop prefix is set. We don't want to compact only a
 		// sub-range. We want to compact all the tables.
-		out = top
-
+		cd.top = top
+		cd.thisRange = getKeyRange(top...)
 	} else {
-		var kr keyRange
-		// cd.top[0] is the oldest file. So we start from the oldest file first.
-		for _, t := range top {
-			dkr := getKeyRange(t)
-			if kr.overlapsWith(dkr) {
-				out = append(out, t)
-				kr.extend(dkr)
-			} else {
+		// Start with the oldest file and extend the overlapping prefix. Compare
+		// user keys so a boundary shared by different versions still overlaps.
+		smallest := y.ParseKey(top[0].Smallest())
+		biggest := y.ParseKey(top[0].Biggest())
+		end := 1
+		for _, tbl := range top[1:] {
+			first := y.ParseKey(tbl.Smallest())
+			last := y.ParseKey(tbl.Biggest())
+			if bytes.Compare(first, biggest) > 0 || bytes.Compare(last, smallest) < 0 {
 				break
 			}
+			if bytes.Compare(first, smallest) < 0 {
+				smallest = first
+			}
+			if bytes.Compare(last, biggest) > 0 {
+				biggest = last
+			}
+			end++
 		}
+		cd.top = slices.Clone(top[:end])
+		cd.thisRange = keyRangeForBounds(smallest, biggest)
 	}
-	cd.thisRange = getKeyRange(out...)
-	cd.top = out
 
 	left, right := cd.nextLevel.overlappingTables(levelHandlerRLocked{}, cd.thisRange)
 	cd.bot = make([]*table.Table, right-left)
@@ -1419,8 +1498,7 @@ func (s *levelsController) fillTables(cd *compactDef) bool {
 	cd.lockLevels()
 	defer cd.unlockLevels()
 
-	tables := make([]*table.Table, len(cd.thisLevel.tables))
-	copy(tables, cd.thisLevel.tables)
+	tables := cd.thisLevel.tables
 	if len(tables) == 0 {
 		return false
 	}
@@ -1430,6 +1508,7 @@ func (s *levelsController) fillTables(cd *compactDef) bool {
 	}
 	// We pick tables, so we compact older tables first. This is similar to
 	// kOldestLargestSeqFirst in RocksDB.
+	tables = slices.Clone(tables)
 	s.sortByHeuristic(tables, cd)
 
 	for _, t := range tables {
@@ -1441,26 +1520,16 @@ func (s *levelsController) fillTables(cd *compactDef) bool {
 		}
 		cd.top = []*table.Table{t}
 		left, right := cd.nextLevel.overlappingTables(levelHandlerRLocked{}, cd.thisRange)
-
-		cd.bot = make([]*table.Table, right-left)
-		copy(cd.bot, cd.nextLevel.tables[left:right])
-
+		cd.bot = cd.nextLevel.tables[left:right:right]
 		if len(cd.bot) == 0 {
-			cd.bot = []*table.Table{}
 			cd.nextRange = cd.thisRange
-			if !s.cstatus.compareAndAdd(thisAndNextLevelRLocked{}, *cd) {
-				continue
-			}
-			return true
-		}
-		cd.nextRange = getKeyRange(cd.bot...)
-
-		if s.cstatus.overlapsWith(cd.nextLevel.level, cd.nextRange) {
-			continue
+		} else {
+			cd.nextRange = getKeyRange(cd.bot[0], cd.bot[len(cd.bot)-1])
 		}
 		if !s.cstatus.compareAndAdd(thisAndNextLevelRLocked{}, *cd) {
 			continue
 		}
+		cd.bot = slices.Clone(cd.bot)
 		return true
 	}
 	return false
@@ -1480,6 +1549,11 @@ func (s *levelsController) runCompactDef(id, l int, cd compactDef) (err error) {
 	}
 
 	timeStart := time.Now()
+	if observer := s.kv.opt.CompactionObserver; observer != nil {
+		defer func() {
+			observer(cd.thisLevel.level, time.Since(timeStart), err)
+		}()
+	}
 
 	thisLevel := cd.thisLevel
 	nextLevel := cd.nextLevel
@@ -1623,7 +1697,9 @@ func (s *levelsController) doCompact(id int, p compactionPriority) error {
 	}
 	defer s.cstatus.delete(cd) // Remove the ranges from compaction status.
 
-	span.SetAttributes(attribute.String("Compaction", fmt.Sprintf("%+v", cd)))
+	if span.IsRecording() {
+		span.SetAttributes(attribute.String("Compaction", fmt.Sprintf("%+v", cd)))
+	}
 	if err := s.runCompactDef(id, l, cd); err != nil {
 		// This compaction couldn't be done successfully.
 		s.kv.opt.Warningf("[Compactor: %d] LOG Compact FAILED with error: %+v: %+v", id, err, cd)
@@ -1647,7 +1723,7 @@ func (s *levelsController) addLevel0Table(t *table.Table) error {
 		// the proper order. (That means this update happens before that of some compaction which
 		// deletes the table.)
 		err := s.kv.manifest.addChanges([]*pb.ManifestChange{
-			newCreateChange(t.ID(), 0, t.KeyID(), t.CompressionType()),
+			newCreateChange(t.ID(), 0, t.KeyID(), t.CompressionType(), t.EncryptionAlgorithm()),
 		}, s.kv.opt)
 		if err != nil {
 			return err
@@ -1675,7 +1751,13 @@ func (s *levelsController) addLevel0Table(t *table.Table) error {
 		if s.kv.IsClosed() || s.kv.flushStopped() {
 			break
 		}
-		stalled = true
+		if !stalled {
+			stalled = true
+			select {
+			case s.l0Pressure <- struct{}{}:
+			default: // A wake-up is already pending.
+			}
+		}
 		// cond.Wait atomically releases l0's write lock and re-acquires it on
 		// wake. Spurious wakeups are safe because we re-check the predicate in
 		// this loop. Wakeups arrive via signalL0Drained() on compaction progress
@@ -1700,10 +1782,17 @@ func (s *levelsController) close() error {
 	return y.Wrap(err, "levelsController.Close")
 }
 
+// pointSSTScratch separates the best value found so far from the level
+// currently being read. Searching another level can overwrite its candidate.
+type pointSSTScratch struct {
+	candidate []byte
+	winner    []byte
+}
+
 // get searches for a given key in all the levels of the LSM tree. It returns
 // key version <= the expected version (version in key). If not found,
 // it returns an empty y.ValueStruct.
-func (s *levelsController) get(key []byte, maxVs y.ValueStruct, startLevel int) (
+func (s *levelsController) get(key []byte, maxVs y.ValueStruct, startLevel int, scratch *pointSSTScratch) (
 	y.ValueStruct, error) {
 	if s.kv.IsClosed() {
 		return y.ValueStruct{}, ErrDBClosed
@@ -1719,9 +1808,13 @@ func (s *levelsController) get(key []byte, maxVs y.ValueStruct, startLevel int) 
 		if h.level < startLevel {
 			continue
 		}
-		vs, err := h.get(key) // Calls h.RLock() and h.RUnlock().
+		var candidate *[]byte
+		if scratch != nil {
+			candidate = &scratch.candidate
+		}
+		vs, err := h.get(key, candidate) // Calls h.RLock() and h.RUnlock().
 		if err != nil {
-			return y.ValueStruct{}, y.Wrapf(err, "get key: %q", key)
+			return y.ValueStruct{}, y.Wrapf(err, "get key: %q", string(key))
 		}
 		if vs.Value == nil && vs.Meta == 0 {
 			continue
@@ -1732,6 +1825,9 @@ func (s *levelsController) get(key []byte, maxVs y.ValueStruct, startLevel int) 
 		}
 		if maxVs.Version < vs.Version {
 			maxVs = vs
+			if scratch != nil {
+				scratch.winner, scratch.candidate = scratch.candidate, scratch.winner
+			}
 		}
 	}
 	if len(maxVs.Value) > 0 {

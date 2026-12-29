@@ -11,15 +11,15 @@ Each cell reports the median of five benchmark runs, followed by the lowest and 
 | Warm 128-byte point read | 3.12 µs (2.97–3.31) | 2.52 µs (2.39–2.76) | 1,017 → 712 |
 | Warm scan of 128 records | 53.93 µs (52.14–56.02) | 56.05 µs (54.77–58.32) | 536 → 536 |
 | Synced 32-key transaction | 7.26 ms (7.00–7.91) | 6.89 ms (6.50–7.39) | 16,130 → 13,990 |
-| 32-byte projection from 1 MiB plaintext value | 2.26 µs (1.89–2.79) | 2.03 µs (1.68–2.03) | 640 → 311 |
-| 32-byte projection from 1 MiB legacy-AES value | 389.15 µs (341.11–474.63) | 2.84 µs (2.71–3.10) | 1,058,489 → 1,416 |
-| Same AES projection, whole-value checksum | 528.31 µs (479.11–535.76) | 540.58 µs (468.82–565.11) | 1,058,489 → 1,058,165 |
+| 32-byte plaintext projection, whole-value checksum off | 2.26 µs (1.89–2.79) | 2.03 µs (1.68–2.03) | 640 → 311 |
+| 32-byte legacy-AES projection, whole-value checksum off | 389.15 µs (341.11–474.63) | 2.84 µs (2.71–3.10) | 1,058,489 → 1,416 |
+| 32-byte legacy-AES projection, whole-value checksum on | 528.31 µs (479.11–535.76) | 540.58 µs (468.82–565.11) | 1,058,489 → 1,058,165 |
 | Prefix deletion, disjoint L0 | 106.53 ms (84.00–130.31) | 47.63 ms (33.37–56.22) | 110,231,113 → 87,255,912 |
 | Prefix deletion, overlapping L0 | 83.67 ms (75.23–142.24) | 66.04 ms (65.14–77.79) | 110,234,040 → 88,604,808 |
 
 Disjoint prefix deletion wrote **4,378,545 → 0 bytes of compaction SST output** per operation. The overlapping case wrote **4,378,547 bytes** with both engines. Plaintext and legacy-AES projection accounted for **1,048,606 → 58 logical value-log bytes** per operation. With whole-value checksum verification, both engines accounted for **1,048,606 bytes**.
 
-The ordinary scan median was about **4% slower** on HBDB and the synced-write median about **5% lower**. Both timing ranges overlap. The plaintext and whole-checksum range workloads also had overlapping timing ranges. HBDB used **15 → 10 Go allocations** per warm point read.
+The ordinary scan median was about **4% slower** on HBDB and the synced-write median about **5% lower**. Both timing ranges overlap. The 137× result describes the legacy-AES slice workload with whole-value checksum verification off on both engines. With verification on, the ranges overlap and HBDB verifies the full entry before returning the slice. HBDB used **15 → 10 Go allocations** per warm point read.
 
 ## What the workloads exercise
 
@@ -37,7 +37,7 @@ The projected-read value-log counters describe logical bytes accounted for by th
 
 - HBDB's ordinary point-read path uses the existing Badger APIs. The read benchmark holds a transaction open and uses a warmed SST. Applications that open a transaction per lookup, scan extensively, or wait on cold storage may see a different result.
 - The prefix deletion shortcut applies only when Level 0 can be ruled out by its key bounds. The overlapping fixture still writes compaction output. A smaller SST rewrite in a fixture says little about SSD endurance without measuring the application's write mix.
-- Use `Item.ValueRange` when the record layout gives you a known byte offset and you need a small part of a large value. The caller still owns the record layout. Preserve your application's integrity requirements. When whole-value checksum verification is enabled, HBDB reads and verifies the complete value before returning the requested slice. Use the ordinary value API for authenticated XChaCha value-log records.
+- Use `Item.ValueRange` when the record layout gives you a known byte offset and you need a small part of a large value. Keep the read verification policy your application requires. Whole-value checksum verification checks the value-log entry before HBDB returns a slice. Write durability is governed separately by the application's sync policy. Both engines ran the synced-write fixture with `SyncWrites=true`.
 - HBDB retains the upstream Go import path and runs as an embedded library. Applications select it with a pinned module replacement. Fork-only storage formats, including experimental columnar SSTs and XChaCha data files, require a compatible reader. See the [options and compatibility guide](../../NORNIC.md#compatibility-and-rollout) before enabling them.
 - Shared SST caches can apply one configured budget across multiple open databases. Size the budget for your stores' combined hot data and measure hit rates and total process memory during rollout.
 

@@ -1,6 +1,6 @@
 # HBDB architecture and options
 
-This guide describes the NornicDB working revision [`9fcda6623ecc`](https://github.com/orneryd/hbdb/commit/9fcda6623eccb11b9e3b92b1aeb9e304ff2e1589), compared with [Badger v4.9.6](https://github.com/dgraph-io/badger/tree/v4.9.6). When assessing a particular NornicDB build, use the replacement version in that build's `go.mod`. Earlier pins have different capabilities.
+This guide describes HBDB's current behavior compared with [Badger v4.9.6](https://github.com/dgraph-io/badger/tree/v4.9.6). When assessing a particular NornicDB build, use the replacement version in that build's `go.mod`. Earlier pins have different capabilities.
 
 ## Storage path
 
@@ -45,7 +45,7 @@ flowchart TD
 
 Each `ReadCache` shares block and encrypted index budgets only among attached databases. A table-open identity keeps independent stores and recycled table IDs apart. The first database open allocates the cache and the last close releases it. Both capacities passed to `NewReadCache` must be positive and are expressed in bytes. These are cache budgets, with process memory also including memtables, mappings, metadata, and other allocations.
 
-`Item.ValueRange(start, length, fn)` uses offsets within the selected logical value. Inline and prefetched values are sliced after loading. The reader validates the full value-log entry before slicing when whole-value checksum verification is enabled or when the entry uses authenticated XChaCha20-Poly1305. The selective value-log path is available for plaintext and legacy AES-CTR records when whole-value checksum verification is disabled. Preserve the read integrity and write sync settings required by the application. Keep the transaction open and copy bytes you need beyond the callback. A logical range is not a guarantee about device reads, mmap page faults, or how many compressed SST bytes must be decoded.
+`Item.ValueRange(start, length, fn)` uses offsets within the selected logical value. Inline and prefetched values are sliced after loading. The reader validates the full value-log entry before slicing when whole-value checksum verification is enabled or when the entry uses authenticated XChaCha20-Poly1305. The selective value-log path is available for plaintext and legacy AES-CTR records when whole-value checksum verification is disabled. Preserve the read integrity and write sync settings required by the application. When reading several regions from a record that requires whole-value validation, use one `Item.Value` call and slice inside its callback. Keep the transaction open and copy bytes you need beyond the callback. A logical range is not a guarantee about device reads, mmap page faults, or how many compressed SST bytes must be decoded.
 
 ## Options and defaults
 

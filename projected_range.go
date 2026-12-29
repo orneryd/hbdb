@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 
+	"github.com/dgraph-io/badger/v4/pb"
 	"github.com/dgraph-io/badger/v4/y"
 )
 
@@ -14,9 +15,9 @@ import (
 // or prefetched value has already been loaded by Badger and is sliced in memory.
 // The callback must not retain the borrowed bytes after it returns.
 //
-// A database configured to verify whole value-log checksums uses the ordinary
-// full-value read, preserving that integrity contract. Applications using
-// selective reads must independently authenticate or checksum their regions.
+// XChaCha20-Poly1305 entries and reads configured to verify whole value-log
+// checksums use the ordinary full-value reader before selecting the range.
+// Applications using selective reads must independently verify their regions.
 func (item *Item) ValueRange(start, length uint32, fn func([]byte) error) error {
 	item.wg.Wait()
 	if item.status == prefetched || item.meta&bitValuePointer == 0 {
@@ -72,6 +73,19 @@ func (vlog *valueLog) readRange(vp valuePointer, start, length uint32) ([]byte, 
 	entry, err := lf.read(vp)
 	if err != nil {
 		return nil, unlock, err
+	}
+	if lf.dataKey != nil && lf.dataKey.EncryptionAlgo == pb.EncryptionAlgo_xchacha20_poly1305 {
+		y.NumReadsVlogAdd(vlog.db.opt.MetricsEnabled, 1)
+		y.NumBytesReadsVlogAdd(vlog.db.opt.MetricsEnabled, int64(len(entry)))
+		value, release, err := vlog.decodeValueLogEntry(vp, lf, entry, unlock)
+		if err != nil {
+			return nil, release, err
+		}
+		end := uint64(start) + uint64(length)
+		if end > uint64(len(value)) {
+			return nil, release, fmt.Errorf("value range [%d:%d] exceeds value length %d", start, end, len(value))
+		}
+		return value[int(start):int(end)], release, nil
 	}
 	// Decode only the bounded header. A corrupt length must not reach a slice or
 	// the encryption stream as an unchecked offset.

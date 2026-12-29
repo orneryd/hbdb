@@ -1033,7 +1033,12 @@ func (vlog *valueLog) Read(vp valuePointer, _ *y.Slice) ([]byte, func(), error) 
 	if err != nil {
 		return nil, cb, err
 	}
+	return vlog.decodeValueLogEntry(vp, lf, buf, cb)
+}
 
+// decodeValueLogEntry decodes a complete entry with its log file locked.
+// The returned callback controls the lifetime of the decoded value.
+func (vlog *valueLog) decodeValueLogEntry(vp valuePointer, lf *logFile, buf []byte, cb func()) ([]byte, func(), error) {
 	if vlog.opt.VerifyValueChecksum {
 		hash := crc32.New(y.CastagnoliCrcTable)
 		if _, err := hash.Write(buf[:len(buf)-crc32.Size]); err != nil {
@@ -1064,10 +1069,11 @@ func (vlog *valueLog) Read(vp valuePointer, _ *y.Slice) ([]byte, func(), error) 
 		if payloadSize > uint64(len(kv)) {
 			return nil, cb, y.ErrEOF
 		}
-		kv, err = lf.decryptKV(kv[:payloadSize], vp.Offset, buf[:headerLen])
+		plaintext, err := lf.decryptKV(kv[:payloadSize], vp.Offset, buf[:headerLen])
 		if err != nil {
 			return nil, cb, err
 		}
+		kv = plaintext
 	}
 	if uint32(len(kv)) < h.klen+h.vlen {
 		vlog.db.opt.Errorf("Invalid read: vp: %+v", vp)

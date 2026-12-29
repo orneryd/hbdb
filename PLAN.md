@@ -1,12 +1,14 @@
 # Nornic storage experiment
 
+This document records the original experiment plan. See the [current engine guide](NORNIC.md) for the working branch and available options.
+
 ## Objective
 
 Reduce NornicDB's property-read, traversal and aggregation costs by combining addressable entity records, compressed column blocks and bounded streaming APIs inside a Badger development line. Preserve graph semantics, value types, transaction visibility and durability. Performance claims require measurements against current NornicDB and upstream Badger.
 
 ## Repository and boundaries
 
-- Public repository: https://github.com/orneryd/nornic-badger
+- Public repository: https://github.com/orneryd/honey-badgerdb
 - Upstream: dgraph-io/badger v4.9.6, commit fbd8d2eefad8be8757249767255faf989945b599; retain its history, Apache-2.0 license and notices.
 - Initially created as a standalone private development copy, this repository is now public at the maintainer's request. Its upstream remote and history are retained. Actions remain disabled so inherited workflows do not execute on push.
 - Keep the upstream Go module path initially; NornicDB can consume a pinned fork revision through a development-only Go replace. No production dependency change in the first stage.

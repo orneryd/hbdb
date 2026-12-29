@@ -2,6 +2,8 @@
 
 This comparison uses the latest published Badger release at the time of measurement, [v4.9.6](https://github.com/dgraph-io/badger/releases/tag/v4.9.6) at `fbd8d2e`, and [HBDB main at `7c5822b`](https://github.com/orneryd/hbdb/commit/7c5822bd6b90cb0b60acd21f5f04e6ee9d676098). Both engines ran on the same Linux amd64 machine with an AMD Ryzen 5 3600, Samsung SSD 860, ext4, Go 1.25.5, `GOMAXPROCS=4`, and `CGO_ENABLED=0`.
 
+HBDB subsequently merged [authenticated XChaCha range reads](https://github.com/orneryd/hbdb/pull/25). A separate five-run comparison before and after that fix found overlapping latency ranges and the same allocation counts for the plaintext and legacy-AES selective-read workloads. The upstream comparison below remains pinned to its original revisions.
+
 ## Results
 
 Each cell reports the median of five benchmark runs, followed by the lowest and highest run averages. The range shows variation across run averages. Request percentiles require individual timings. Allocated bytes count Go allocation per operation. Measuring peak memory or RSS requires process-level sampling.

@@ -68,8 +68,12 @@ func TestL0StallUnstallSignal(t *testing.T) {
 			close(done)
 		}()
 
-		// The add must block while L0 is at/above the stall threshold.
-		time.Sleep(200 * time.Millisecond)
+		// A stalled add promptly signals the L0 compactor before yielding the lock.
+		select {
+		case <-db.lc.l0Pressure:
+		case <-time.After(5 * time.Second):
+			t.Fatal("stalled L0 add did not signal compaction")
+		}
 		require.False(t, added.Load(), "addLevel0Table should stall at the threshold")
 
 		// Drain one table below the stall threshold and signal. The waiter should

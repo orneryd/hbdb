@@ -35,8 +35,9 @@ type levelsController struct {
 	l0stallsMs atomic.Int64
 
 	// The following are initialized once and const.
-	levels []*levelHandler
-	kv     *DB
+	levels     []*levelHandler
+	kv         *DB
+	l0Pressure chan struct{}
 
 	cstatus compactStatus
 }
@@ -69,8 +70,9 @@ func revertToManifest(kv *DB, mf *Manifest, idMap map[uint64]struct{}) error {
 func newLevelsController(db *DB, mf *Manifest) (*levelsController, error) {
 	y.AssertTrue(db.opt.NumLevelZeroTablesStall > db.opt.NumLevelZeroTables)
 	s := &levelsController{
-		kv:     db,
-		levels: make([]*levelHandler, db.opt.MaxLevels),
+		kv:         db,
+		levels:     make([]*levelHandler, db.opt.MaxLevels),
+		l0Pressure: make(chan struct{}, 1),
 	}
 	s.cstatus.tables = make(map[uint64]struct{})
 	s.cstatus.levels = make([]*levelCompactStatus, db.opt.MaxLevels)
@@ -478,9 +480,19 @@ func (s *levelsController) levelTargets() targets {
 func (s *levelsController) runCompactor(id int, lc *z.Closer) {
 	defer lc.Done()
 
+	// Worker zero prioritizes L0. Let a stalled flusher prompt it without
+	// waiting for the next scheduled compaction.
+	var pressure <-chan struct{}
+	if id == 0 {
+		pressure = s.l0Pressure
+	}
+	prompt := false
 	randomDelay := time.NewTimer(time.Duration(rand.Int31n(1000)) * time.Millisecond)
 	select {
 	case <-randomDelay.C:
+	case <-pressure:
+		randomDelay.Stop()
+		prompt = true
 	case <-lc.HasBeenClosed():
 		randomDelay.Stop()
 		return
@@ -518,7 +530,7 @@ func (s *levelsController) runCompactor(id int, lc *z.Closer) {
 	}
 
 	var priosBuffer []compactionPriority
-	runOnce := func() bool {
+	runOnce := func(l0Only bool) bool {
 		prios := s.pickCompactLevels(priosBuffer)
 		defer func() {
 			priosBuffer = prios
@@ -528,6 +540,9 @@ func (s *levelsController) runCompactor(id int, lc *z.Closer) {
 			prios = moveL0toFront(prios)
 		}
 		for _, p := range prios {
+			if l0Only && p.level != 0 {
+				break
+			}
 			if id == 0 && p.level == 0 {
 				// Allow worker zero to run level 0, irrespective of its adjusted score.
 			} else if p.adjusted < 1.0 {
@@ -549,6 +564,15 @@ func (s *levelsController) runCompactor(id int, lc *z.Closer) {
 		run(p)
 
 	}
+	runIfStalled := func() {
+		if s.levels[0].numTables() >= s.kv.opt.NumLevelZeroTablesStall {
+			runOnce(true)
+		}
+	}
+	if prompt {
+		runIfStalled()
+	}
+
 	count := 0
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
@@ -562,8 +586,10 @@ func (s *levelsController) runCompactor(id int, lc *z.Closer) {
 				tryLmaxToLmaxCompaction()
 				count = 0
 			} else {
-				runOnce()
+				runOnce(false)
 			}
+		case <-pressure:
+			runIfStalled()
 		case <-lc.HasBeenClosed():
 			return
 		}
@@ -1725,7 +1751,13 @@ func (s *levelsController) addLevel0Table(t *table.Table) error {
 		if s.kv.IsClosed() || s.kv.flushStopped() {
 			break
 		}
-		stalled = true
+		if !stalled {
+			stalled = true
+			select {
+			case s.l0Pressure <- struct{}{}:
+			default: // A wake-up is already pending.
+			}
+		}
 		// cond.Wait atomically releases l0's write lock and re-acquires it on
 		// wake. Spurious wakeups are safe because we re-check the predicate in
 		// this loop. Wakeups arrive via signalL0Drained() on compaction progress

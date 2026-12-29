@@ -149,11 +149,12 @@ func checkSequentialReaderTransfersOnlyPrivateBlocks(t *testing.T, codec options
 	defer held.decrRef()
 	saved := bytes.Clone(held.data)
 	first := it.ValueCopy()
-	var previous *Block
+	var previousData *byte
+	previousPosition := -1
 	reused := 0
 	for j := 0; it.Valid(); j++ {
 		b := it.bi.block
-		if previous != nil && previous != b && &previous.data[0] == &b.data[0] {
+		if previousPosition != it.bpos && previousData == &b.data[0] {
 			reused++
 		}
 		if b != held {
@@ -161,13 +162,37 @@ func checkSequentialReaderTransfersOnlyPrivateBlocks(t *testing.T, codec options
 		}
 		require.Equal(t, keys[j], it.Key())
 		require.Equal(t, rows[j], it.Value().Value)
-		previous = b
+		previousData = &b.data[0]
+		previousPosition = it.bpos
 		it.Next()
 	}
 	require.Equal(t, rows[0], first.Value)
 	require.Equal(t, saved, held.data)
 	require.NoError(t, held.verifyCheckSum())
 	require.Positive(t, reused, "sequential uniquely owned decoded or decrypted blocks should recycle their allocation")
+}
+
+func TestUncachedIteratorReusesBlockMetadata(t *testing.T) {
+	tbl, keys, values := newIteratorBufferFixture(t, "entry", options.Snappy, pb.EncryptionAlgo_aes)
+	it := tbl.NewIterator(NOCACHE)
+	defer it.Close()
+	descriptors := make(map[*Block]struct{})
+	for i := 0; ; i++ {
+		if i == 0 {
+			it.Rewind()
+		} else {
+			it.Next()
+		}
+		if !it.Valid() {
+			require.Equal(t, len(keys), i)
+			require.ErrorIs(t, it.err, io.EOF)
+			break
+		}
+		descriptors[it.bi.block] = struct{}{}
+		require.Equal(t, keys[i], it.Key())
+		require.Equal(t, values[i], it.Value().Value)
+	}
+	require.Equal(t, 1, len(descriptors), "reuse the private descriptor throughout the scan")
 }
 
 func TestBlockBufferTransferBounds(t *testing.T) {
@@ -213,6 +238,26 @@ func TestBlockBufferCacheEviction(t *testing.T) {
 	require.True(t, ok)
 	require.Same(t, held, cached)
 	prior := bytes.Clone(held.data)
+	func() {
+		it := tbl.NewIterator(NOCACHE)
+		defer it.Close()
+		got, err := it.readBlock(1)
+		require.NoError(t, err)
+		require.Same(t, held, got)
+		require.Nil(t, it.privateBlock, "a cached hit needs no private metadata")
+		got.decrRef()
+
+		it.Rewind()
+		require.Same(t, it.privateBlock, it.bi.block)
+		for it.Valid() && it.bpos == 0 {
+			it.Next()
+		}
+		require.True(t, it.Valid())
+		require.Same(t, held, it.bi.block)
+		require.Nil(t, it.privateBlock.data)
+		require.Nil(t, it.privateBlock.checksum)
+		require.Nil(t, it.privateBlock.entryOffsets)
+	}()
 	for _, flags := range []int{NOCACHE, NOCACHE | REVERSED} {
 		require.NoError(t, checkIteratorBufferScan(tbl, keys, values, flags))
 	}

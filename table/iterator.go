@@ -165,6 +165,7 @@ func (itr *blockIterator) prev() {
 // Iterator is an iterator for a Table.
 type Iterator struct {
 	decryptScratch []byte
+	privateBlock   *Block // A descriptor that this iterator never admits to the cache.
 	t              *Table
 	bpos           int
 	bi             blockIterator
@@ -192,6 +193,7 @@ func (itr *Iterator) releaseBlockBuffers() {
 	itr.bi.Close()
 	itr.bi = blockIterator{}
 	itr.decryptScratch = nil
+	itr.privateBlock = nil
 }
 
 func (itr *Iterator) reset() {
@@ -212,19 +214,23 @@ func (itr *Iterator) readBlock(idx int) (*Block, error) {
 	if itr.useCache() {
 		return itr.t.block(idx, true)
 	}
-	return itr.t.readBlock(idx, false, &itr.decryptScratch, nil)
+	return itr.readUncachedBlock(idx, nil)
+}
+
+func (itr *Iterator) readUncachedBlock(idx int, spare *[]byte) (*Block, error) {
+	return itr.t.readBlockWithIndex(idx, false, &itr.decryptScratch, spare, &itr.privateBlock, itr.t.fetchIndex())
 }
 
 // advanceBlock is called only after sequential iteration exhausts the current block.
 func (itr *Iterator) advanceBlock() (*Block, error) {
-	if itr.useCache() || itr.bi.block == nil || !itr.t.reusesBlockBuffer() {
+	if itr.useCache() || itr.bi.block == nil {
 		return itr.readBlock(itr.bpos)
 	}
 	// Transfer the exhausted block before reading its successor. A cache hit
 	// or a larger successor leaves the unused allocation for us to free.
-	spare := itr.bi.block.release(true)
+	spare := itr.bi.block.release(itr.t.reusesBlockBuffer())
 	itr.bi.block = nil
-	block, err := itr.t.readBlock(itr.bpos, false, &itr.decryptScratch, &spare)
+	block, err := itr.readUncachedBlock(itr.bpos, &spare)
 	z.Free(spare)
 	return block, err
 }

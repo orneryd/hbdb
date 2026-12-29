@@ -232,7 +232,8 @@ type Block struct {
 	entriesIndexStart int      // start index of entryOffsets list
 	entryOffsets      []uint32 // used to binary search an entry in the block.
 	chkLen            int      // checksum length.
-	freeMe            bool     // used to determine if the blocked should be reused.
+	freeMe            bool     // data is allocator-owned, rather than a view of mapped bytes.
+	private           bool     // metadata may be retained by a single uncached reader.
 	ref               atomic.Int32
 }
 
@@ -246,12 +247,8 @@ func (b *Block) incrRef() bool {
 		// reached zero first, because if it did, then we should absolutely not
 		// use this block.
 		ref := b.ref.Load()
-		// The ref would not be equal to 0 unless the existing
-		// block get evicted before this line. If the ref is zero, it means that
-		// the block is already added the the blockPool and cannot be used
-		// anymore. The ref of a new block is 1 so the following condition will
-		// be true only if the block got reused before we could increment its
-		// ref.
+		// A zero ref means this cache entry lost its last reference
+		// before we could acquire one.
 		if ref == 0 {
 			return false
 		}
@@ -281,11 +278,17 @@ func (b *Block) release(recycle bool) []byte {
 	// an allocator-backed block may transfer or free its storage.
 	if b.ref.Add(-1) == 0 {
 		NumBlocks.Add(-1)
+		data := b.data
+		if b.private {
+			// A cache hit can leave the descriptor idle for the rest of the
+			// scan. Drop all views into the retired block before reusing it.
+			b.data, b.checksum, b.entryOffsets = nil, nil, nil
+		}
 		if b.freeMe {
-			if recycle && cap(b.data) > 0 && cap(b.data) <= maxIteratorBlockBuffer {
-				return b.data[:cap(b.data)]
+			if recycle && cap(data) > 0 && cap(data) <= maxIteratorBlockBuffer {
+				return data[:cap(data)]
 			}
-			z.Free(b.data)
+			z.Free(data)
 		}
 	}
 	y.AssertTrue(b.ref.Load() >= 0)
@@ -601,17 +604,14 @@ func (t *Table) offsets(ko *fb.BlockOffset, i int) bool {
 // slice stored in the block will be reused when the ref becomes zero. The
 // caller should release the block by calling block.decrRef() on it.
 func (t *Table) block(idx int, useCache bool) (*Block, error) {
-	return t.readBlock(idx, useCache, nil, nil)
-}
-
-func (t *Table) readBlock(idx int, useCache bool, scratch, spare *[]byte) (*Block, error) {
-	return t.readBlockWithIndex(idx, useCache, scratch, spare, t.fetchIndex())
+	return t.readBlockWithIndex(idx, useCache, nil, nil, nil, t.fetchIndex())
 }
 
 // readBlockWithIndex lets a full-table verifier use one pinned index image
 // throughout its scan. Ristretto can evict an encrypted index between two
 // adjacent blocks, so fetching it afresh repeatedly decrypts the same bytes.
-func (t *Table) readBlockWithIndex(idx int, useCache bool, scratch, spare *[]byte, index *fb.TableIndex) (*Block, error) {
+func (t *Table) readBlockWithIndex(idx int, useCache bool, scratch, spare *[]byte,
+	privateBlock **Block, index *fb.TableIndex) (*Block, error) {
 	y.AssertTruef(idx >= 0, "idx=%d", idx)
 	if idx >= index.OffsetsLength() {
 		return nil, errors.New("block out of index")
@@ -632,7 +632,23 @@ func (t *Table) readBlockWithIndex(idx int, useCache bool, scratch, spare *[]byt
 
 	var ko fb.BlockOffset
 	y.AssertTrue(index.Offsets(&ko, idx))
-	blk := &Block{offset: int(ko.Offset())}
+	// Cache entries must keep their identities even after eviction because a
+	// reader may be about to acquire a reference. Reuse only an uncached
+	// descriptor owned by this iterator or checksum scan.
+	var blk *Block
+	if !useCache && privateBlock != nil {
+		if *privateBlock == nil {
+			*privateBlock = new(Block)
+		}
+		if (*privateBlock).ref.Load() == 0 {
+			blk = *privateBlock
+		}
+	}
+	if blk == nil {
+		blk = &Block{offset: int(ko.Offset())}
+	} else {
+		*blk = Block{offset: int(ko.Offset()), private: true}
+	}
 	blk.ref.Store(1)
 	defer blk.decrRef() // Deal with any errors, where blk would not be returned.
 	NumBlocks.Add(1)
@@ -822,11 +838,12 @@ func (t *Table) VerifyChecksum() error {
 	// allocating decryption and Snappy output for every block. A block
 	// still releases its bytes normally when another reader owns it.
 	var decryptScratch, blockSpare []byte
+	var privateBlock *Block
 	defer func() { z.Free(blockSpare) }()
 	for i := 0; i < ti.OffsetsLength(); i++ {
 		// Validation must not populate the read cache or pin an entire
 		// table of decrypted and decompressed blocks until the loop returns.
-		b, err := t.readBlockWithIndex(i, false, &decryptScratch, &blockSpare, ti)
+		b, err := t.readBlockWithIndex(i, false, &decryptScratch, &blockSpare, &privateBlock, ti)
 		if err == nil {
 			if t.opt.ChkMode != options.OnBlockRead && t.opt.ChkMode != options.OnTableAndBlockRead {
 				err = b.verifyCheckSum()

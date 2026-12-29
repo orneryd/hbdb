@@ -655,18 +655,14 @@ func (b *Builder) encrypt(data []byte, kind encryptedRecordKind, ordinal uint32)
 	if b.DataKey().EncryptionAlgo != pb.EncryptionAlgo_aes {
 		return nil, fmt.Errorf("unsupported table encryption algorithm %d", b.DataKey().EncryptionAlgo)
 	}
-	iv, err := y.GenerateIV()
-	if err != nil {
-		return data, y.Wrapf(err, "Error while generating IV in Builder.encrypt")
+	dst := b.recordSpace(len(data) + aes.BlockSize)
+	iv := dst[len(data):]
+	if _, err := rand.Read(iv); err != nil {
+		return data, y.Wrapf(err, "while generating AES table IV")
 	}
-	needSz := len(data) + len(iv)
-	dst := b.recordSpace(needSz)
-
-	if err = b.aes.xor(dst[:len(data)], data, b.DataKey().Data, iv); err != nil {
-		return data, y.Wrapf(err, "Error while encrypting in Builder.encrypt")
+	if err := b.aes.xor(dst[:len(data)], data, b.DataKey().Data, iv); err != nil {
+		return data, y.Wrapf(err, "while encrypting AES table record")
 	}
-
-	y.AssertTrue(len(iv) == copy(dst[len(data):], iv))
 	return dst, nil
 }
 

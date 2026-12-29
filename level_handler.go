@@ -268,8 +268,9 @@ func (s *levelHandler) close() error {
 	return y.Wrap(err, "levelHandler.close")
 }
 
-// getTableForKey acquires a read-lock to access s.tables. It returns a list of tableHandlers.
-func (s *levelHandler) getTableForKey(key []byte) ([]*table.Table, func() error) {
+// pointTables takes references while reading the level's table list. A caller
+// releases the references after seeking, outside the level lock.
+func (s *levelHandler) pointTables(key []byte, tables []*table.Table) []*table.Table {
 	s.RLock()
 	defer s.RUnlock()
 
@@ -277,19 +278,11 @@ func (s *levelHandler) getTableForKey(key []byte) ([]*table.Table, func() error)
 		// For level 0, we need to check every table. Remember to make a copy as s.tables may change
 		// once we exit this function, and we don't want to lock s.tables while seeking in tables.
 		// CAUTION: Reverse the tables.
-		out := make([]*table.Table, 0, len(s.tables))
 		for i := len(s.tables) - 1; i >= 0; i-- {
-			out = append(out, s.tables[i])
+			tables = append(tables, s.tables[i])
 			s.tables[i].IncrRef()
 		}
-		return out, func() error {
-			for _, t := range out {
-				if err := t.DecrRef(); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
+		return tables
 	}
 	// For level >= 1, we can do a binary search as key range does not overlap.
 	idx := sort.Search(len(s.tables), func(i int) bool {
@@ -297,47 +290,36 @@ func (s *levelHandler) getTableForKey(key []byte) ([]*table.Table, func() error)
 	})
 	if idx >= len(s.tables) {
 		// Given key is strictly > than every element we have.
-		return nil, func() error { return nil }
+		return tables
 	}
 	tbl := s.tables[idx]
 	tbl.IncrRef()
-	return []*table.Table{tbl}, tbl.DecrRef
+	return append(tables, tbl)
 }
 
-// get returns value for a given key or the key after that. If not found, return nil.
-func (s *levelHandler) get(key []byte, scratch *[]byte) (y.ValueStruct, error) {
-	tables, decr := s.getTableForKey(key)
-	keyNoTs := y.ParseKey(key)
-
-	hash := y.Hash(keyNoTs)
-	var maxVs y.ValueStruct
+// get returns the newest visible version of the key in this level.
+func (s *levelHandler) get(key []byte, reader *table.PointReader, scratch *[]byte) (maxVs y.ValueStruct, err error) {
+	var local [8]*table.Table
+	tables := s.pointTables(key, local[:0])
+	defer func() {
+		for _, t := range tables {
+			if closeErr := t.DecrRef(); closeErr != nil && err == nil {
+				err = closeErr
+			}
+		}
+	}()
+	hash := y.Hash(y.ParseKey(key))
 	for _, th := range tables {
 		if th.DoesNotHave(hash) {
 			y.NumLSMBloomHitsAdd(s.db.opt.MetricsEnabled, s.strLevel, 1)
 			continue
 		}
-
-		it := th.NewIterator(0)
-		defer it.Close()
-
 		y.NumLSMGetsAdd(s.db.opt.MetricsEnabled, s.strLevel, 1)
-		it.Seek(key)
-		if !it.Valid() {
-			continue
-		}
-		if y.SameKey(key, it.Key()) {
-			if version := y.ParseTs(it.Key()); maxVs.Version < version {
-				if scratch == nil {
-					maxVs = it.ValueCopy()
-				} else {
-					maxVs = it.ValueCopyInto(*scratch)
-					*scratch = maxVs.Value
-				}
-				maxVs.Version = version
-			}
+		if value := reader.ReadValue(th, key, maxVs.Version, scratch); value.Version > maxVs.Version {
+			maxVs = value
 		}
 	}
-	return maxVs, decr()
+	return maxVs, nil
 }
 
 // appendIterators appends iterators to an array of iterators, for merging.

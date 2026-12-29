@@ -120,3 +120,42 @@ func TestPointReaderScratchFindsSnapshotAcrossLSM(t *testing.T) {
 		t.Fatal("point reads did not use the SST scratch")
 	}
 }
+
+func BenchmarkSSTPointSelection(b *testing.B) {
+	for _, scheme := range []string{"plaintext", "aes", "xchacha"} {
+		b.Run(scheme, func(b *testing.B) {
+			values := storeCacheFixture(64, 42)
+			options := appendStoreCacheFixture(b, scheme, values)
+			db, err := Open(options)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer db.Close()
+			tx := db.NewTransaction(false)
+			defer tx.Discard()
+			var point PointReader
+			keys := make([][]byte, len(values))
+			for i := range keys {
+				keys[i] = fmt.Appendf(nil, "%d", i)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				for i, key := range keys {
+					item, err := point.Get(tx, key)
+					if err != nil {
+						b.Fatal(err)
+					}
+					if err := item.Value(func(got []byte) error {
+						if !bytes.Equal(got, values[i]) {
+							return fmt.Errorf("wrong value for %q", key)
+						}
+						return nil
+					}); err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+		})
+	}
+}

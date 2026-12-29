@@ -118,6 +118,7 @@ type Table struct {
 
 	IsInmemory bool // Set to true if the table is on level 0 and opened in memory.
 	opt        *Options
+	aes        tableAES
 }
 
 type cheapIndex struct {
@@ -652,7 +653,11 @@ func (t *Table) readBlockWithIndex(idx int, useCache bool, scratch, spare *[]byt
 			}
 			temporary = (*scratch)[:len(blk.data):len(blk.data)]
 		}
-		if blk.data, err = t.decryptInto(blk.data, temporary == nil, encryptedDataBlock, uint32(idx), temporary); err != nil {
+		var decryptSpare *[]byte
+		if t.opt.Compression == options.None {
+			decryptSpare = spare
+		}
+		if blk.data, err = t.decryptInto(blk.data, temporary == nil, encryptedDataBlock, uint32(idx), temporary, decryptSpare); err != nil {
 			return nil, err
 		}
 		// Decompression consumes the iterator-owned plaintext synchronously.
@@ -814,21 +819,21 @@ func (t *Table) VerifyChecksum() error {
 	ti := t.fetchIndex()
 	// Table verification visits every block exactly once. Reuse the same
 	// bounded private buffers as a sequential uncached reader instead of
-	// allocating a decryption and Snappy output for every block. A block
+	// allocating decryption and Snappy output for every block. A block
 	// still releases its bytes normally when another reader owns it.
-	var decryptScratch, decodedSpare []byte
-	defer func() { z.Free(decodedSpare) }()
+	var decryptScratch, blockSpare []byte
+	defer func() { z.Free(blockSpare) }()
 	for i := 0; i < ti.OffsetsLength(); i++ {
 		// Validation must not populate the read cache or pin an entire
 		// table of decrypted and decompressed blocks until the loop returns.
-		b, err := t.readBlockWithIndex(i, false, &decryptScratch, &decodedSpare, ti)
+		b, err := t.readBlockWithIndex(i, false, &decryptScratch, &blockSpare, ti)
 		if err == nil {
 			if t.opt.ChkMode != options.OnBlockRead && t.opt.ChkMode != options.OnTableAndBlockRead {
 				err = b.verifyCheckSum()
 			}
 			if spare := b.release(true); spare != nil {
-				z.Free(decodedSpare)
-				decodedSpare = spare
+				z.Free(blockSpare)
+				blockSpare = spare
 			}
 		}
 		if err != nil {
@@ -861,18 +866,37 @@ func (t *Table) EncryptionAlgorithm() pb.EncryptionAlgo {
 	return t.opt.DataKey.EncryptionAlgo
 }
 
-// decrypt decrypts the given data. It should be called only after checking shouldDecrypt.
-func (t *Table) decrypt(data []byte, viaCalloc bool, kind encryptedRecordKind, ordinal uint32) ([]byte, error) {
-	return t.decryptInto(data, viaCalloc, kind, ordinal, nil)
+// reusesBlockBuffer reports whether the next uncached block can decode
+// directly into the last block's owned allocation.
+func (t *Table) reusesBlockBuffer() bool {
+	return t.opt.Compression == options.Snappy ||
+		(t.opt.Compression == options.None && t.shouldDecrypt())
 }
 
-func (t *Table) decryptInto(data []byte, viaCalloc bool, kind encryptedRecordKind, ordinal uint32, scratch []byte) ([]byte, error) {
+func blockBuffer(spare *[]byte, size int, tag string) []byte {
+	if spare == nil || size <= 0 || len(*spare) < size {
+		return z.Calloc(size, tag)
+	}
+	dst := (*spare)[:size]
+	// Value views can be resliced within their capacity. Clear any
+	// bytes past the end that were part of the previous block.
+	clear((*spare)[size:])
+	*spare = nil
+	return dst
+}
+
+// decrypt decrypts the given data. It should be called only after checking shouldDecrypt.
+func (t *Table) decrypt(data []byte, viaCalloc bool, kind encryptedRecordKind, ordinal uint32) ([]byte, error) {
+	return t.decryptInto(data, viaCalloc, kind, ordinal, nil, nil)
+}
+
+func (t *Table) decryptInto(data []byte, viaCalloc bool, kind encryptedRecordKind, ordinal uint32, scratch []byte, spare *[]byte) ([]byte, error) {
 	dstFor := func(size int) []byte {
 		if scratch != nil {
 			return scratch[:size:size]
 		}
 		if viaCalloc {
-			return z.Calloc(size, "Table.Decrypt")
+			return blockBuffer(spare, size, "Table.Decrypt")
 		}
 		return make([]byte, size)
 	}
@@ -912,7 +936,7 @@ func (t *Table) decryptInto(data []byte, viaCalloc bool, kind encryptedRecordKin
 	data = data[:len(data)-aes.BlockSize]
 
 	dst := dstFor(len(data))
-	if err := y.XORBlock(dst, data, t.opt.DataKey.Data, iv); err != nil {
+	if err := t.aes.xor(dst, data, t.opt.DataKey.Data, iv); err != nil {
 		if viaCalloc {
 			z.Free(dst)
 		}
@@ -973,15 +997,7 @@ func (t *Table) decompressInto(b *Block, spare *[]byte) error {
 		return nil
 	case options.Snappy:
 		if sz, err := snappy.DecodedLen(b.data); err == nil {
-			if spare != nil && sz > 0 && len(*spare) >= sz {
-				dst = (*spare)[:sz]
-				// Value views can be resliced within their capacity. Clear the
-				// surplus before exposing the shorter decoded block.
-				clear((*spare)[sz:])
-				*spare = nil
-			} else {
-				dst = z.Calloc(sz, "Table.Decompress")
-			}
+			dst = blockBuffer(spare, sz, "Table.Decompress")
 		} else {
 			dst = z.Calloc(len(b.data)*4, "Table.Decompress") // Take a guess.
 		}

@@ -123,7 +123,24 @@ func BenchmarkSequentialBlockBufferScan(b *testing.B) {
 }
 
 func TestSequentialReaderTransfersOnlyPrivateBlocks(t *testing.T) {
-	tbl, keys, rows := newIteratorBufferFixture(t, "entry", options.Snappy, pb.EncryptionAlgo_xchacha20_poly1305)
+	for _, tc := range []struct {
+		name  string
+		codec options.CompressionType
+		algo  pb.EncryptionAlgo
+	}{
+		{"SnappyXChaCha", options.Snappy, pb.EncryptionAlgo_xchacha20_poly1305},
+		{"UncompressedAES", options.None, pb.EncryptionAlgo_aes},
+		{"UncompressedXChaCha", options.None, pb.EncryptionAlgo_xchacha20_poly1305},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkSequentialReaderTransfersOnlyPrivateBlocks(t, tc.codec, tc.algo)
+		})
+	}
+}
+
+func checkSequentialReaderTransfersOnlyPrivateBlocks(t *testing.T, codec options.CompressionType, algo pb.EncryptionAlgo) {
+	t.Helper()
+	tbl, keys, rows := newIteratorBufferFixture(t, "entry", codec, algo)
 	it := tbl.NewIterator(NOCACHE)
 	defer it.Close()
 	it.Rewind()
@@ -150,7 +167,7 @@ func TestSequentialReaderTransfersOnlyPrivateBlocks(t *testing.T) {
 	require.Equal(t, rows[0], first.Value)
 	require.Equal(t, saved, held.data)
 	require.NoError(t, held.verifyCheckSum())
-	require.Positive(t, reused, "sequential uniquely owned decoded blocks should recycle their allocation")
+	require.Positive(t, reused, "sequential uniquely owned decoded or decrypted blocks should recycle their allocation")
 }
 
 func TestBlockBufferTransferBounds(t *testing.T) {
@@ -228,6 +245,18 @@ func TestDecryptErrorReleasesOwnedDestination(t *testing.T) {
 	before := z.NumAllocBytes()
 	_, err := tbl.decrypt(make([]byte, 64), true, encryptedDataBlock, 0)
 	require.Error(t, err)
+	require.Equal(t, before, z.NumAllocBytes())
+
+	tbl = &Table{opt: &Options{DataKey: &pb.DataKey{
+		EncryptionAlgo: pb.EncryptionAlgo_xchacha20_poly1305,
+		Data:           bytes.Repeat([]byte{45}, 32),
+	}}}
+	spare := z.Calloc(64, "TestDecryptErrorReleasesOwnedDestination")
+	// A rejected record never becomes visible and consumes the transferred
+	// allocation exactly once, just like a freshly allocated destination.
+	_, err = tbl.decryptInto(make([]byte, 64), true, encryptedDataBlock, 0, nil, &spare)
+	require.ErrorContains(t, err, "while authenticating table block")
+	require.Nil(t, spare)
 	require.Equal(t, before, z.NumAllocBytes())
 }
 

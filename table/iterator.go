@@ -8,7 +8,6 @@ package table
 import (
 	"bytes"
 	"fmt"
-	"github.com/dgraph-io/badger/v4/options"
 	"github.com/dgraph-io/ristretto/v2/z"
 	"io"
 	"sort"
@@ -218,7 +217,7 @@ func (itr *Iterator) readBlock(idx int) (*Block, error) {
 
 // advanceBlock is called only after sequential iteration exhausts the current block.
 func (itr *Iterator) advanceBlock() (*Block, error) {
-	if itr.useCache() || itr.t.opt.Compression != options.Snappy || itr.bi.block == nil {
+	if itr.useCache() || itr.bi.block == nil || !itr.t.reusesBlockBuffer() {
 		return itr.readBlock(itr.bpos)
 	}
 	// Transfer the exhausted block before reading its successor. A cache hit

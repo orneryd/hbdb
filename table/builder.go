@@ -124,6 +124,7 @@ type Builder struct {
 	lenOffsets    uint32
 	keyHashes     []uint32 // Used for building the bloomfilter.
 	opts          *Options
+	aes           tableAES
 	maxVersion    uint64
 	onDiskSize    uint32
 	staleDataSize int
@@ -661,7 +662,7 @@ func (b *Builder) encrypt(data []byte, kind encryptedRecordKind, ordinal uint32)
 	needSz := len(data) + len(iv)
 	dst := b.recordSpace(needSz)
 
-	if err = y.XORBlock(dst[:len(data)], data, b.DataKey().Data, iv); err != nil {
+	if err = b.aes.xor(dst[:len(data)], data, b.DataKey().Data, iv); err != nil {
 		return data, y.Wrapf(err, "Error while encrypting in Builder.encrypt")
 	}
 

@@ -5,7 +5,12 @@
 
 package table
 
-import "encoding/binary"
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"encoding/binary"
+	"sync"
+)
 
 type encryptedRecordKind byte
 
@@ -23,4 +28,23 @@ func encryptedRecordAAD(kind encryptedRecordKind, ordinal uint32) [5]byte {
 	aad[0] = byte(kind)
 	binary.BigEndian.PutUint32(aad[1:], ordinal)
 	return aad
+}
+
+// tableAES prepares one immutable AES key schedule per SST reader or builder.
+// Each record still uses a fresh CTR stream with its own IV.
+type tableAES struct {
+	once  sync.Once
+	block cipher.Block
+	err   error
+}
+
+func (a *tableAES) xor(dst, src, key, iv []byte) error {
+	a.once.Do(func() {
+		a.block, a.err = aes.NewCipher(key)
+	})
+	if a.err != nil {
+		return a.err
+	}
+	cipher.NewCTR(a.block, iv).XORKeyStream(dst, src)
+	return nil
 }

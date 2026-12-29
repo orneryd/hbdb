@@ -139,3 +139,56 @@ func TestValueRangeFollowsRelocatedValueLogRecord(t *testing.T) {
 		})
 	}
 }
+
+func TestValueRangeReadsAuthenticatedValueLog(t *testing.T) {
+	dir := t.TempDir()
+	key := bytes.Repeat([]byte{7}, 32)
+	legacy := bytes.Repeat([]byte("legacy value-log data"), 4096)
+	authenticated := bytes.Repeat([]byte("authenticated value-log data"), 4096)
+	opts := func(algorithm EncryptionAlgorithm) Options {
+		return xchachaTestOptions(dir, key, algorithm).
+			WithSyncWrites(true).WithVerifyValueChecksum(false).WithValueThreshold(1024)
+	}
+	write := func(algorithm EncryptionAlgorithm, name string, value []byte) {
+		db, err := Open(opts(algorithm))
+		require.NoError(t, err)
+		putCipherTestValue(t, db, name, value)
+		require.NoError(t, db.Close())
+	}
+	write(EncryptionAES, "legacy", legacy)
+	write(EncryptionXChaCha20Poly1305, "authenticated", authenticated)
+
+	metric, ok := expvar.Get("badger_read_bytes_vlog").(*expvar.Int)
+	require.True(t, ok)
+	for _, selected := range []EncryptionAlgorithm{EncryptionXChaCha20Poly1305, EncryptionAES} {
+		db, err := Open(opts(selected))
+		require.NoError(t, err)
+		for _, item := range []struct {
+			name  string
+			value []byte
+		}{{"legacy", legacy}, {"authenticated", authenticated}} {
+			t.Run(fmt.Sprintf("selected_%d/%s", selected, item.name), func(t *testing.T) {
+				requireCipherTestValue(t, db, item.name, item.value)
+				before := metric.Value()
+				require.NoError(t, db.View(func(tx *Txn) error {
+					record, err := tx.Get([]byte(item.name))
+					if err != nil {
+						return err
+					}
+					require.NotZero(t, record.meta&bitValuePointer)
+					const start, length = 12345, 31
+					return record.ValueRange(start, length, func(value []byte) error {
+						require.Equal(t, item.value[start:start+length], value)
+						return nil
+					})
+				}))
+				if item.name == "legacy" {
+					require.Less(t, metric.Value()-before, int64(1024))
+				} else {
+					require.Greater(t, metric.Value()-before, int64(len(item.value)))
+				}
+			})
+		}
+		require.NoError(t, db.Close())
+	}
+}

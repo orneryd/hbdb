@@ -350,7 +350,7 @@ func exceedsSize(prefix string, max int64, key []byte) error {
 		prefix, len(key), max, prefix, hex.Dump(key[:1<<10]))
 }
 
-func (txn *Txn) modify(e *Entry) error {
+func (txn *Txn) modify(e *Entry, key string) error {
 	const maxKeySize = 65000
 
 	switch {
@@ -390,10 +390,13 @@ func (txn *Txn) modify(e *Entry) error {
 	// If a duplicate entry was inserted in managed mode, move it to the duplicate writes slice.
 	// Add the entry to duplicateWrites only if both the entries have different versions. For
 	// same versions, we will overwrite the existing entry.
-	if oldEntry, ok := txn.pendingWrites[string(e.Key)]; ok && oldEntry.version != e.version {
+	if key == "" {
+		key = string(e.Key)
+	}
+	if oldEntry, ok := txn.pendingWrites[key]; ok && oldEntry.version != e.version {
 		txn.duplicateWrites = append(txn.duplicateWrites, oldEntry)
 	}
-	txn.pendingWrites[string(e.Key)] = e
+	txn.pendingWrites[key] = e
 	return nil
 }
 
@@ -406,13 +409,19 @@ func (txn *Txn) Set(key, val []byte) error {
 	return txn.SetEntry(NewEntry(key, val))
 }
 
+// SetString adds a key-value pair with an immutable key string. The
+// transaction retains val until it ends, as Set does.
+func (txn *Txn) SetString(key string, val []byte) error {
+	return txn.modify(NewEntry([]byte(key), val), key)
+}
+
 // SetEntry takes an Entry struct and adds the key-value pair in the struct,
 // along with other metadata to the database.
 //
 // The current transaction keeps a reference to the entry passed in argument.
 // Users must not modify the entry until the end of the transaction.
 func (txn *Txn) SetEntry(e *Entry) error {
-	return txn.modify(e)
+	return txn.modify(e, "")
 }
 
 // Delete deletes a key.
@@ -428,7 +437,7 @@ func (txn *Txn) Delete(key []byte) error {
 		Key:  key,
 		meta: bitDelete,
 	}
-	return txn.modify(e)
+	return txn.modify(e, "")
 }
 
 // Get looks for key and returns corresponding Item.

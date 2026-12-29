@@ -21,6 +21,41 @@ import (
 	"github.com/dgraph-io/ristretto/v2/z"
 )
 
+func TestTxnSetStringSharesPendingWrites(t *testing.T) {
+	runBadgerTest(t, nil, func(t *testing.T, db *DB) {
+		const key = "node\x00suffix"
+		tx := db.NewTransaction(true)
+		defer tx.Discard()
+
+		require.ErrorIs(t, tx.SetString("", nil), ErrEmptyKey)
+		require.ErrorIs(t, tx.SetString(string(badgerPrefix)+"test", nil), ErrInvalidKey)
+		require.NoError(t, tx.Set([]byte(key), []byte("byte key")))
+		require.NoError(t, tx.SetString(key, []byte("same key")))
+		require.Len(t, tx.pendingWrites, 1)
+		item, err := tx.Get([]byte(key))
+		require.NoError(t, err)
+		got, err := item.ValueCopy(nil)
+		require.NoError(t, err)
+		require.Equal(t, []byte("same key"), got)
+		require.NoError(t, tx.Delete([]byte(key)))
+		_, err = tx.Get([]byte(key))
+		require.ErrorIs(t, err, ErrKeyNotFound)
+		require.NoError(t, tx.SetString(key, []byte("retained")))
+		require.NoError(t, tx.Commit())
+
+		require.NoError(t, db.View(func(view *Txn) error {
+			require.ErrorIs(t, view.SetString(key, nil), ErrReadOnlyTxn)
+			item, err := view.Get([]byte(key))
+			require.NoError(t, err)
+			got, err := item.ValueCopy(nil)
+			require.NoError(t, err)
+			require.Equal(t, []byte("retained"), got)
+			return nil
+		}))
+		require.ErrorIs(t, tx.SetString(key, nil), ErrDiscardedTxn)
+	})
+}
+
 func TestTxnSimple(t *testing.T) {
 	runBadgerTest(t, nil, func(t *testing.T, db *DB) {
 		txn := db.NewTransaction(true)

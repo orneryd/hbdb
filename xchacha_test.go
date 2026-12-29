@@ -237,7 +237,7 @@ func TestEncryptedLogReplayAfterKill(t *testing.T) {
 		db, err := Open(opts(dir, algo))
 		require.NoError(t, err)
 		putCipherTestValue(t, db, "inline", inline)
-		putCipherTestValue(t, db, "large", large)
+		require.NoError(t, db.Update(func(txn *Txn) error { return txn.SetString("large", large) }))
 		self, err := os.FindProcess(os.Getpid())
 		require.NoError(t, err)
 		fmt.Println("writes acknowledged")

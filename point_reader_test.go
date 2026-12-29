@@ -22,7 +22,7 @@ func TestPointReaderSnapshotAndConflict(t *testing.T) {
 	value := []byte("original")
 	set := func(v []byte) {
 		t.Helper()
-		if err := db.Update(func(txn *Txn) error { return txn.Set(key, v) }); err != nil {
+		if err := db.Update(func(txn *Txn) error { return txn.SetString(string(key), v) }); err != nil {
 			t.Fatal(err)
 		}
 	}

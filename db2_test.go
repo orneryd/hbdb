@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dgraph-io/badger/v4/options"
@@ -754,6 +755,53 @@ func TestDropPrefixWithNoData(t *testing.T) {
 		require.NoError(t, db.DropPrefix(prefixes...))
 		require.Equal(t, memFid+1, db.nextMemFid)
 	})
+}
+
+func TestPrefixOperationsIgnoreInternalTimestampSuffix(t *testing.T) {
+	dir := t.TempDir()
+	opts := DefaultOptions(dir).WithLogger(nil).WithNumCompactors(0).WithCompactL0OnClose(false)
+	keep, prefix, discard := []byte{'a'}, []byte{'a', 0xff}, []byte{'a', 0xff, 'x'}
+	db, err := Open(opts)
+	require.NoError(t, err)
+	require.NoError(t, db.Update(func(tx *Txn) error { return tx.Set(keep, []byte("keep")) }))
+	require.NoError(t, db.Close())
+	db, err = Open(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	onDisk, uncompressed := db.EstimateSize(prefix)
+	assert.Zero(t, onDisk)
+	assert.Zero(t, uncompressed)
+	require.NoError(t, db.Update(func(tx *Txn) error { return tx.Set(discard, []byte("discard")) }))
+	require.NoError(t, db.DropPrefix(prefix))
+	require.NoError(t, db.View(func(tx *Txn) error {
+		_, err := tx.Get(discard)
+		require.ErrorIs(t, err, ErrKeyNotFound)
+		_, err = tx.Get(keep)
+		return err
+	}))
+}
+
+func TestDropPrefixPurgesKeysHiddenByTombstones(t *testing.T) {
+	opts := DefaultOptions(t.TempDir()).WithLogger(nil).WithNumCompactors(0).WithCompactL0OnClose(false)
+	db, err := OpenManaged(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	key := []byte("drop/deleted")
+	write := db.NewTransactionAt(1, true)
+	require.NoError(t, write.Set(key, []byte("old value")))
+	require.NoError(t, write.CommitAt(2, nil))
+	write = db.NewTransactionAt(2, true)
+	require.NoError(t, write.Delete(key))
+	require.NoError(t, write.CommitAt(3, nil))
+	readOld := func() error {
+		view := db.NewTransactionAt(2, false)
+		defer view.Discard()
+		_, err := view.Get(key)
+		return err
+	}
+	require.NoError(t, readOld())
+	require.NoError(t, db.DropPrefix([]byte("drop/")))
+	require.ErrorIs(t, readOld(), ErrKeyNotFound)
 }
 
 func TestDropAllDropPrefix(t *testing.T) {

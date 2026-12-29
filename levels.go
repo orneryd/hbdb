@@ -290,7 +290,7 @@ func (s *levelsController) dropPrefixes(prefixes [][]byte) error {
 				}
 				if err := s.doCompact(174, cp); err != nil {
 					opt.Warningf("While compacting level 0: %v", err)
-					return nil
+					return err
 				}
 			}
 			continue
@@ -787,7 +787,7 @@ func (s *levelsController) subcompact(it y.Iterator, kr keyRange, cd compactDef,
 		var tableKr keyRange
 		for ; it.Valid(); it.Next() {
 			// See if we need to skip the prefix.
-			if len(cd.dropPrefixes) > 0 && hasAnyPrefixes(it.Key(), cd.dropPrefixes) {
+			if len(cd.dropPrefixes) > 0 && hasAnyPrefixes(y.ParseKey(it.Key()), cd.dropPrefixes) {
 				numSkips++
 				updateStats(it.Value())
 				continue
@@ -967,8 +967,7 @@ func (s *levelsController) compactBuildTables(
 
 	keepTable := func(t *table.Table) bool {
 		for _, prefix := range cd.dropPrefixes {
-			if bytes.HasPrefix(t.Smallest(), prefix) &&
-				bytes.HasPrefix(t.Biggest(), prefix) {
+			if boundsShareUserPrefix(t.Smallest(), t.Biggest(), prefix) {
 				// All the keys in this table have the dropPrefix. So, this
 				// table does not need to be in the iterator and can be
 				// dropped immediately.
@@ -1099,8 +1098,8 @@ func hasAnyPrefixes(s []byte, listOfPrefixes [][]byte) bool {
 }
 
 func containsPrefix(table *table.Table, prefix []byte) bool {
-	smallValue := table.Smallest()
-	largeValue := table.Biggest()
+	smallValue := y.ParseKey(table.Smallest())
+	largeValue := y.ParseKey(table.Biggest())
 	if bytes.HasPrefix(smallValue, prefix) {
 		return true
 	}
@@ -1113,7 +1112,7 @@ func containsPrefix(table *table.Table, prefix []byte) bool {
 		// In table iterator's Seek, we assume that key has version in last 8 bytes. We set
 		// version=0 (ts=math.MaxUint64), so that we don't skip the key prefixed with prefix.
 		ti.Seek(y.KeyWithTs(prefix, math.MaxUint64))
-		return bytes.HasPrefix(ti.Key(), prefix)
+		return ti.Valid() && bytes.HasPrefix(y.ParseKey(ti.Key()), prefix)
 	}
 
 	if bytes.Compare(prefix, smallValue) > 0 &&
@@ -1124,6 +1123,10 @@ func containsPrefix(table *table.Table, prefix []byte) bool {
 	}
 
 	return false
+}
+
+func boundsShareUserPrefix(first, last, prefix []byte) bool {
+	return bytes.HasPrefix(y.ParseKey(first), prefix) && bytes.HasPrefix(y.ParseKey(last), prefix)
 }
 
 func containsAnyPrefixes(table *table.Table, listOfPrefixes [][]byte) bool {

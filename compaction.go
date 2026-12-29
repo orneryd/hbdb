@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"slices"
 	"sync"
 
 	"github.com/dgraph-io/badger/v4/table"
@@ -104,12 +105,16 @@ func getKeyRange(tables ...*table.Table) keyRange {
 		}
 	}
 
-	// We pick all the versions of the smallest and the biggest key. Note that version zero would
-	// be the rightmost key, considering versions are default sorted in descending order.
-	return keyRange{
-		left:  y.KeyWithTs(y.ParseKey(smallest), math.MaxUint64),
-		right: y.KeyWithTs(y.ParseKey(biggest), 0),
-	}
+	return keyRangeForBounds(y.ParseKey(smallest), y.ParseKey(biggest))
+}
+
+// keyRangeForBounds takes user keys and covers every version of both endpoints.
+// Own the bounds together; the input may belong to a table being compacted.
+func keyRangeForBounds(smallest, biggest []byte) keyRange {
+	buf := make([]byte, 0, len(smallest)+len(biggest)+16)
+	left := y.AppendKeyWithTs(buf, smallest, math.MaxUint64)
+	right := y.AppendKeyWithTs(left, biggest, 0)[len(left):]
+	return keyRange{left: left[:len(left):len(left)], right: right}
 }
 
 type levelCompactStatus struct {
@@ -135,17 +140,9 @@ func (lcs *levelCompactStatus) overlapsWith(dst keyRange) bool {
 }
 
 func (lcs *levelCompactStatus) remove(dst keyRange) bool {
-	final := lcs.ranges[:0]
-	var found bool
-	for _, r := range lcs.ranges {
-		if !r.equals(dst) {
-			final = append(final, r)
-		} else {
-			found = true
-		}
-	}
-	lcs.ranges = final
-	return found
+	before := len(lcs.ranges)
+	lcs.ranges = slices.DeleteFunc(lcs.ranges, func(r keyRange) bool { return r.equals(dst) })
+	return len(lcs.ranges) != before
 }
 
 type compactStatus struct {
@@ -195,8 +192,10 @@ func (cs *compactStatus) compareAndAdd(_ thisAndNextLevelRLocked, cd compactDef)
 	thisLevel.ranges = append(thisLevel.ranges, cd.thisRange)
 	nextLevel.ranges = append(nextLevel.ranges, cd.nextRange)
 	thisLevel.delSize += cd.thisSize
-	for _, t := range append(cd.top, cd.bot...) {
-		cs.tables[t.ID()] = struct{}{}
+	for _, tables := range [2][]*table.Table{cd.top, cd.bot} {
+		for _, t := range tables {
+			cs.tables[t.ID()] = struct{}{}
+		}
 	}
 	return true
 }
@@ -230,9 +229,11 @@ func (cs *compactStatus) delete(cd compactDef) {
 		fmt.Printf("Next Level:\n%s\n", nextLevel.debug())
 		log.Fatal("keyRange not found")
 	}
-	for _, t := range append(cd.top, cd.bot...) {
-		_, ok := cs.tables[t.ID()]
-		y.AssertTrue(ok)
-		delete(cs.tables, t.ID())
+	for _, tables := range [2][]*table.Table{cd.top, cd.bot} {
+		for _, t := range tables {
+			_, ok := cs.tables[t.ID()]
+			y.AssertTrue(ok)
+			delete(cs.tables, t.ID())
+		}
 	}
 }

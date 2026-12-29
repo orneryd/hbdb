@@ -1092,66 +1092,63 @@ func (db *DB) FlushError() error {
 	return nil
 }
 
-// ensureRoomForWrite is always called serially. It blocks (without busy-polling)
-// until the current memtable can be flushed, i.e. until flushChan has room.
+// ensureRoomForWrite is called by the serialized writer. Close and drop drain
+// that writer before replacing the active memtable themselves.
 func (db *DB) ensureRoomForWrite() error {
-	db.lock.Lock()
-	defer db.lock.Unlock()
-
-	y.AssertTrue(db.mt != nil) // A nil mt indicates that DB is being closed.
+	current := db.mt
+	y.AssertTrue(current != nil)
 	if err := db.FlushError(); err != nil {
 		return err
 	}
-	if !db.mt.isFull() {
+	if !current.isFull() {
 		return nil
 	}
-	// The flusher can retire this WAL as soon as we hand the table over.
-	if err := db.mt.syncPendingWAL(); err != nil {
+	// Sync before handing the old WAL to the flusher. Readers can keep
+	// accessing the published table while this sync runs.
+	if err := current.syncPendingWAL(); err != nil {
 		return err
 	}
 
-	for {
+	db.lock.Lock()
+	for len(db.flushChan) == cap(db.flushChan) {
 		if err := db.FlushError(); err != nil {
+			db.lock.Unlock()
 			return err
 		}
-		// Only this writer enqueues while the DB is open. Allocate its
-		// replacement first so a failed create cannot leave db.mt nil.
-		if len(db.flushChan) < cap(db.flushChan) {
-			next, err := db.newMemTable()
-			if err != nil {
-				return fmt.Errorf("cannot create new mem table: %w", err)
-			}
-			db.flushChan <- db.mt
-			db.opt.Debugf("Flushing memtable, mt.size=%d size of flushChan: %d\n",
-				db.mt.sl.MemSize(), len(db.flushChan))
-			// We manage to push this task. Let's modify imm.
-			db.imm = append(db.imm, db.mt)
-			db.mt = next
-			// New memtable is empty. We certainly have room.
-			return nil
-		} else {
-			// flushChan is full. Rather than busy-sleep, wait to be signalled when
-			// the flush goroutine drains a memtable from imm (which frees a slot in
-			// flushChan). flushCond.Wait atomically releases db.lock (allowing the
-			// flusher to update imm and push) and re-acquires it on wake; we then
-			// re-attempt the non-blocking push in this loop.
-			//
-			// Bail out with errNoRoom ONLY when the DB is closing, so that Close's
-			// closers.writes.SignalAndWait() (which waits for the write goroutine)
-			// cannot hang here. The gate must be IsClosed() (set solely by close()),
-			// NOT blockWrites: blockWrites is also raised transiently by blockWrite()
-			// during DropPrefix/DropAll, and their prepareToDrop() drain flushes any
-			// already-accepted writes through this path expressly "so that we don't
-			// miss any entries". Bailing on blockWrites there would drop acknowledged
-			// writes under flushChan pressure (compaction is still running during the
-			// drain, so waiting for room is safe and cannot deadlock). This matches
-			// the pre-cond behavior, which looped until the push succeeded.
-			if db.IsClosed() {
-				return errNoRoom
-			}
-			db.flushCond.Wait()
+		// Close wakes this waiter under the same lock. DropPrefix and
+		// DropAll also block admission, but must still drain accepted writes.
+		if db.IsClosed() {
+			db.lock.Unlock()
+			return errNoRoom
 		}
+		db.flushCond.Wait()
 	}
+	db.lock.Unlock()
+
+	// Only this writer enqueues during normal operation, so capacity can
+	// only grow while it opens the new WAL and allocates the arena.
+	next, err := db.newMemTable()
+	if err != nil {
+		return fmt.Errorf("cannot create new mem table: %w", err)
+	}
+
+	currentSize := current.sl.MemSize()
+	db.lock.Lock()
+	if err := db.FlushError(); err != nil {
+		db.lock.Unlock()
+		// A flush failed during creation. Discard the unused replacement
+		// and leave the current table available for retry or WAL recovery.
+		next.DecrRef()
+		return err
+	}
+	db.flushChan <- current
+	db.imm = append(db.imm, current)
+	db.mt = next
+	db.lock.Unlock()
+	if db.opt.Logger != nil {
+		db.opt.Debugf("Flushing memtable, mt.size=%d size of flushChan: %d", currentSize, len(db.flushChan))
+	}
+	return nil
 }
 
 func arenaSize(opt Options) int64 {
@@ -1251,10 +1248,12 @@ func (db *DB) flushMemtable(lc *z.Closer) {
 			// TODO: This logic is dirty AF. Any change and this could easily break.
 			db.flushErr.Store(nil)
 			y.AssertTrue(mt == db.imm[0])
+			db.imm[0] = nil
 			db.imm = db.imm[1:]
-			mt.DecrRef() // Return memory.
-			// unlock
 			db.lock.Unlock()
+			// The SST is already published. The last reference can unmap
+			// and delete the WAL without holding the memtable list lock.
+			mt.DecrRef()
 			// A memtable has been flushed and removed from imm; a slot in flushChan
 			// is now free. Wake any writer blocked in ensureRoomForWrite so it can
 			// retry its non-blocking push. Broadcasting after unlock is safe because

@@ -57,3 +57,38 @@ func BenchmarkVerifyChecksumBlocks(b *testing.B) {
 		}
 	}
 }
+
+func TestSeekPinsOneEncryptedIndex(t *testing.T) {
+	tbl, keys, rows := newIteratorBufferFixture(t, "seek", options.Snappy, pb.EncryptionAlgo_aes)
+	cache, err := ristretto.NewCache[uint64, *fb.TableIndex](&ristretto.Config[uint64, *fb.TableIndex]{
+		NumCounters: 1000, MaxCost: 1, BufferItems: 64, Metrics: true,
+	})
+	require.NoError(t, err)
+	defer cache.Close()
+	original := tbl.opt.IndexCache
+	tbl.opt.IndexCache = cache
+	defer func() { tbl.opt.IndexCache = original }()
+
+	lookups := func() uint64 { return cache.Metrics.Hits() + cache.Metrics.Misses() }
+	for _, flags := range []int{0, NOCACHE, REVERSED, NOCACHE | REVERSED} {
+		it := tbl.NewIterator(flags)
+		for _, i := range []int{0, 96, len(keys) - 1} {
+			before := lookups()
+			it.Seek(keys[i])
+			require.True(t, it.Valid())
+			require.Equal(t, keys[i], it.Key())
+			require.Equal(t, rows[i], it.Value().Value)
+			require.Equal(t, before+1, lookups(), "one index image covers the binary search and block read")
+		}
+		require.NoError(t, it.Close())
+	}
+	before := lookups()
+	require.NotEmpty(t, tbl.KeySplits(12, nil))
+	require.Equal(t, before+1, lookups(), "one index image covers all selected split points")
+
+	index, err := tbl.readTableIndex()
+	require.NoError(t, err)
+	before = lookups()
+	require.Equal(t, index.StaleDataSize(), tbl.StaleDataSize())
+	require.Equal(t, before, lookups(), "stale-byte accounting uses metadata loaded at open")
+}

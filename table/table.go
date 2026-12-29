@@ -126,6 +126,7 @@ type cheapIndex struct {
 	KeyCount          uint32
 	UncompressedSize  uint32
 	OnDiskSize        uint32
+	StaleDataSize     uint32
 	BloomFilterLength int
 	OffsetsLength     int
 }
@@ -541,6 +542,7 @@ func (t *Table) initIndex() (*fb.BlockOffset, error) {
 		KeyCount:          index.KeyCount(),
 		UncompressedSize:  index.UncompressedSize(),
 		OnDiskSize:        index.OnDiskSize(),
+		StaleDataSize:     index.StaleDataSize(),
 		OffsetsLength:     index.OffsetsLength(),
 		BloomFilterLength: index.BloomFilterLength(),
 	}
@@ -558,7 +560,8 @@ func (t *Table) KeySplits(n int, prefix []byte) []string {
 		return nil
 	}
 
-	oLen := t.offsetsLength()
+	index := t.fetchIndex()
+	oLen := index.OffsetsLength()
 	jump := oLen / n
 	if jump == 0 {
 		jump = 1
@@ -567,10 +570,7 @@ func (t *Table) KeySplits(n int, prefix []byte) []string {
 	var bo fb.BlockOffset
 	var res []string
 	for i := 0; i < oLen; i += jump {
-		if i >= oLen {
-			i = oLen - 1
-		}
-		y.AssertTrue(t.offsets(&bo, i))
+		y.AssertTrue(index.Offsets(&bo, i))
 		if bytes.HasPrefix(bo.KeyBytes(), prefix) {
 			res = append(res, string(bo.KeyBytes()))
 		}
@@ -594,10 +594,6 @@ func (t *Table) fetchIndex() *fb.TableIndex {
 	y.Check(err)
 	t.opt.IndexCache.Set(t.indexKey(), index, int64(t.indexLen))
 	return index
-}
-
-func (t *Table) offsets(ko *fb.BlockOffset, i int) bool {
-	return t.fetchIndex().Offsets(ko, i)
 }
 
 // block function return a new block. Each block holds a ref and the byte
@@ -779,7 +775,7 @@ func (t *Table) IndexSize() int {
 func (t *Table) Size() int64 { return int64(t.tableSize) }
 
 // StaleDataSize is the amount of stale data (that can be dropped by a compaction )in this SST.
-func (t *Table) StaleDataSize() uint32 { return t.fetchIndex().StaleDataSize() }
+func (t *Table) StaleDataSize() uint32 { return t.cheapIndex().StaleDataSize }
 
 // Smallest is its smallest key, or nil if there are none
 func (t *Table) Smallest() []byte { return t.smallest }

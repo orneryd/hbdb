@@ -41,7 +41,7 @@ func newReadCaches(opt Options) (*ristretto.Cache[[]byte, *table.Block], *ristre
 		config := ristretto.Config[[]byte, *table.Block]{
 			NumCounters: max(1, opt.BlockCacheSize/int64(max(1, opt.BlockSize))) * 8,
 			MaxCost:     opt.BlockCacheSize,
-			BufferItems: 64,
+			BufferItems: 256, // Batch policy updates from dense SST point reads.
 			Metrics:     true,
 			OnExit:      table.BlockEvictHandler,
 		}

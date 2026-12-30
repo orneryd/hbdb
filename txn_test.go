@@ -56,6 +56,33 @@ func TestTxnSetStringSharesPendingWrites(t *testing.T) {
 	})
 }
 
+func TestTxnReserveWritesPreservesReadsAndPendingEntries(t *testing.T) {
+	runBadgerTest(t, nil, func(t *testing.T, db *DB) {
+		key := []byte("source")
+		require.NoError(t, db.Update(func(tx *Txn) error {
+			return tx.Set(key, []byte("before"))
+		}))
+		tx := db.NewTransaction(true)
+		defer tx.Discard()
+
+		_, err := tx.Get(key)
+		require.NoError(t, err)
+		tx.ReserveWrites(16000)
+		require.NoError(t, tx.SetString("pending", []byte("kept")))
+		tx.ReserveWrites(32000)
+		item, err := tx.Get([]byte("pending"))
+		require.NoError(t, err)
+		actual, err := item.ValueCopy(nil)
+		require.NoError(t, err)
+		require.Equal(t, []byte("kept"), actual)
+
+		require.NoError(t, db.Update(func(peer *Txn) error {
+			return peer.Set(key, []byte("after"))
+		}))
+		require.ErrorIs(t, tx.Commit(), ErrConflict)
+	})
+}
+
 func TestTxnSimple(t *testing.T) {
 	runBadgerTest(t, nil, func(t *testing.T, db *DB) {
 		txn := db.NewTransaction(true)

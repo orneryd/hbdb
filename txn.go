@@ -756,6 +756,20 @@ func (txn *Txn) CommitWith(cb func(error)) {
 	go runTxnCallback(&txnCb{user: cb, commit: commitCb})
 }
 
+// ReserveWrites preallocates the pending map of an empty update transaction.
+// It is a hint for callers staging a known batch. It does not change the
+// transaction's entry or byte limits.
+func (txn *Txn) ReserveWrites(expected int) {
+	if !txn.update || txn.discarded || len(txn.pendingWrites) != 0 || expected < 128 {
+		return
+	}
+	expected = int(min(int64(expected), txn.db.opt.maxBatchCount-1))
+	txn.pendingWrites = make(map[string]*Entry, expected)
+	if txn.db.opt.DetectConflicts {
+		txn.conflictKeys = make(map[uint64]struct{}, expected)
+	}
+}
+
 // EnableOrderedWrites sorts the writes of this transaction by key before
 // commit when it has a large, single-version batch. The write pipeline can
 // then reuse skiplist search positions. It is intended for bulk loading.

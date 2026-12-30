@@ -8,6 +8,7 @@
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
+  <a href="#performance-vs-upstream-badger">Benchmarks</a> ·
   <a href="#what-changed-from-upstream">What changed</a> ·
   <a href="NORNIC.md">Architecture and options</a> ·
   <a href="docs/brand.md">Brand reference</a>
@@ -80,6 +81,17 @@ cd hbdb
 git checkout 9fcda6623eccb11b9e3b92b1aeb9e304ff2e1589
 go install ./badger
 ```
+
+## Performance vs. upstream Badger
+
+Compared with [Badger v4.9.6](https://github.com/dgraph-io/badger/releases/tag/v4.9.6), HBDB `7c5822b` showed two gains through the existing Badger APIs. Figures are medians from five matched Linux runs on one Ryzen 5 3600 with an SSD.
+
+| Workload | Badger → HBDB | What it means |
+| --- | --- | --- |
+| Warm 128-byte point read | **3.12 → 2.52 µs** and **15 → 10 allocations** | About 19% less time per lookup with the usual `Txn.Get` API. |
+| Delete a prefix outside the Level 0 key ranges | **106.53 → 47.63 ms** and **4.18 MiB → 0 B of SST compaction output** | Maintenance can skip rewriting unrelated tables. If the prefix overlaps Level 0, both engines write compaction output. |
+
+Projected reads with whole-value checksum verification were about 0.53 ms in both engines. The scan and synced-write timings also overlapped across runs. The scan median was about 4% slower and the synced-write median about 5% lower on HBDB in these fixtures. The numbers describe embedded storage operations on these workloads. See the [full comparison, raw samples, and reproduction commands](docs/performance/upstream-comparison.md) for settings and adoption trade-offs.
 
 ## What changed from upstream
 

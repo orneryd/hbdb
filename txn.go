@@ -225,6 +225,8 @@ func (o *oracle) cleanupCommittedTransactions() { // Must be called under o.Lock
 		}
 		tmp = append(tmp, txn)
 	}
+	// The backing array otherwise keeps the retired transactions' maps live.
+	clear(o.committedTxns[len(tmp):])
 	o.committedTxns = tmp
 }
 

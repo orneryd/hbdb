@@ -1004,3 +1004,26 @@ func TestConflict(t *testing.T) {
 		runTest(t, testAndSetItr)
 	})
 }
+
+func TestConflictHistoryReleasesRetiredMaps(t *testing.T) {
+	oracle := oracle{
+		isManaged: true, detectConflicts: true, discardTs: 3,
+		committedTxns: []committedTxn{
+			{ts: 2, conflictKeys: map[uint64]struct{}{10: {}}},
+			{ts: 3, conflictKeys: map[uint64]struct{}{20: {}}},
+			{ts: 4, conflictKeys: map[uint64]struct{}{30: {}}},
+		},
+	}
+	history := oracle.committedTxns
+	oracle.cleanupCommittedTransactions()
+	require.Len(t, oracle.committedTxns, 1)
+	require.Equal(t, uint64(4), history[0].ts)
+	require.True(t, oracle.hasConflict(&Txn{readTs: 3, reads: []uint64{30}}))
+	require.False(t, oracle.hasConflict(&Txn{readTs: 3, reads: []uint64{10, 20}}))
+	require.Zero(t, history[1])
+	require.Zero(t, history[2])
+
+	oracle.setDiscardTs(4)
+	require.Empty(t, oracle.committedTxns)
+	require.Zero(t, history[0])
+}

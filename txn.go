@@ -43,7 +43,9 @@ type oracle struct {
 	// committedTxns contains all committed writes (contains fingerprints
 	// of keys written and their latest commit counter).
 	committedTxns []committedTxn
-	lastCleanupTs uint64
+	// Used only to choose a comparison strategy before taking the write lock.
+	conflictHistoryLength atomic.Int64
+	lastCleanupTs         uint64
 
 	// closer is used to stop watermarks.
 	closer *z.Closer
@@ -125,8 +127,22 @@ func (o *oracle) discardAtOrBelow() uint64 {
 	return o.readMark.DoneUntil()
 }
 
-// hasConflict must be called while having a lock.
-func (o *oracle) hasConflict(txn *Txn) bool {
+// prepareReadMembership indexes the engine's own complete read fingerprints
+// outside the commit locks. Small or recent transactions use the slice directly.
+func (o *oracle) prepareReadMembership(txn *Txn) map[uint64]struct{} {
+	if len(txn.reads) < 512 || o.conflictHistoryLength.Load() < 128 {
+		return nil
+	}
+	reads := make(map[uint64]struct{}, len(txn.reads))
+	for _, key := range txn.reads {
+		reads[key] = struct{}{}
+	}
+	return reads
+}
+
+// hasConflict must be called while having a lock. It always compares the
+// current history, including commits made while readMembership was prepared.
+func (o *oracle) hasConflict(txn *Txn, readMembership map[uint64]struct{}) bool {
 	if len(txn.reads) == 0 {
 		return false
 	}
@@ -141,6 +157,14 @@ func (o *oracle) hasConflict(txn *Txn) bool {
 			continue
 		}
 
+		if readMembership != nil && len(committedTxn.conflictKeys) < len(txn.reads) {
+			for key := range committedTxn.conflictKeys {
+				if _, has := readMembership[key]; has {
+					return true
+				}
+			}
+			continue
+		}
 		for _, ro := range txn.reads {
 			if _, has := committedTxn.conflictKeys[ro]; has {
 				return true
@@ -151,11 +175,11 @@ func (o *oracle) hasConflict(txn *Txn) bool {
 	return false
 }
 
-func (o *oracle) newCommitTs(txn *Txn) (uint64, bool) {
+func (o *oracle) newCommitTs(txn *Txn, readMembership map[uint64]struct{}) (uint64, bool) {
 	o.Lock()
 	defer o.Unlock()
 
-	if o.hasConflict(txn) {
+	if o.hasConflict(txn, readMembership) {
 		return 0, true
 	}
 
@@ -183,6 +207,7 @@ func (o *oracle) newCommitTs(txn *Txn) (uint64, bool) {
 			ts:           ts,
 			conflictKeys: txn.conflictKeys,
 		})
+		o.conflictHistoryLength.Store(int64(len(o.committedTxns)))
 	}
 
 	return ts, false
@@ -228,6 +253,7 @@ func (o *oracle) cleanupCommittedTransactions() { // Must be called under o.Lock
 	// The backing array otherwise keeps the retired transactions' maps live.
 	clear(o.committedTxns[len(tmp):])
 	o.committedTxns = tmp
+	o.conflictHistoryLength.Store(int64(len(tmp)))
 }
 
 func (o *oracle) doneCommit(cts uint64) {
@@ -557,6 +583,7 @@ func (txn *Txn) Discard() {
 
 func (txn *Txn) commitAndSend() (func() error, error) {
 	orc := txn.db.orc
+	readMembership := orc.prepareReadMembership(txn)
 	// Ensure that the order in which we get the commit timestamp is the same as
 	// the order in which we push these updates to the write channel. So, we
 	// acquire a writeChLock before getting a commit timestamp, and only release
@@ -564,7 +591,7 @@ func (txn *Txn) commitAndSend() (func() error, error) {
 	orc.writeChLock.Lock()
 	defer orc.writeChLock.Unlock()
 
-	commitTs, conflict := orc.newCommitTs(txn)
+	commitTs, conflict := orc.newCommitTs(txn, readMembership)
 	if conflict {
 		return nil, ErrConflict
 	}

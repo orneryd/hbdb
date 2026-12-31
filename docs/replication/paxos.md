@@ -115,8 +115,9 @@ serving application writes after a majority of voters is reachable.
    with a deadline and a stable ID. Reuse the same ID and mutations after
    an uncertain result. Success returns the original applied slot.
    `ErrRequestConflict` means the ID was already used with different
-   mutations. A batch supports puts and deletes and is limited to 128 KiB
-   encoded. Decided records and retry outcomes are retained.
+   mutations. A batch supports up to 512 puts and deletes and 128 KiB
+   encoded. Use the default HBDB memtable size or a size large enough to
+   hold the full replicated batch and its metadata. Decided records and retry outcomes are retained.
 5. `Get` reads the local applied view, which can lag. For a fenced read, submit
    an empty command with a **fresh** request ID, wait for success, and read
    from that same replica. `Applied` returns the local contiguous watermark.

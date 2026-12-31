@@ -98,6 +98,12 @@ func Open(options badger.Options, config Config, transport Transport) (*Replica,
 	if err != nil {
 		return nil, err
 	}
+	// Every voter must be able to apply the protocol's maximum command
+	// in one transaction, including both copies of its encoded metadata.
+	if db.MaxBatchCount() < MaxMutations+8 || db.MaxBatchSize() < 4*MaxCommandBytes {
+		err := fmt.Errorf("paxos: memtable too small for the replicated batch limit")
+		return nil, errors.Join(err, db.Close())
+	}
 	group := identity{memberFormat, config.Group, config.Node, config.Members}
 	if err := db.Update(func(txn *badger.Txn) error {
 		stored, found, err := read[identity](txn, identityKey)

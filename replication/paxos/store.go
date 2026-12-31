@@ -21,7 +21,9 @@ import (
 const (
 	// MaxCommandBytes limits the encoded size of an atomic write batch.
 	MaxCommandBytes = 128 << 10
-	memberFormat    = 1
+	// MaxMutations limits the number of entries in one atomic write batch.
+	MaxMutations = 512
+	memberFormat = 1
 )
 
 var (
@@ -118,6 +120,9 @@ func validKey(key []byte) bool { return len(key) > 0 && len(key) <= 4096 }
 func validateCommand(command Command) error {
 	if len(command.ID) == 0 || len(command.ID) > 256 || !utf8.ValidString(command.ID) {
 		return fmt.Errorf("paxos: request ID must be 1–256 bytes")
+	}
+	if len(command.Mutations) > MaxMutations {
+		return fmt.Errorf("paxos: command exceeds %d mutations", MaxMutations)
 	}
 	size := len(command.ID)
 	for _, mutation := range command.Mutations {

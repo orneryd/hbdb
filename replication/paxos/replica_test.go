@@ -198,3 +198,37 @@ func TestPersistentMembershipAndBootstrap(t *testing.T) {
 	_, err = Open(options, config, network)
 	require.ErrorContains(t, err, "existing store belongs to another")
 }
+
+func TestBatchLimitsKeepAllVotersAbleToApply(t *testing.T) {
+	cluster := newCluster(t)
+	config := Config{Group: "cluster", Node: "a", Members: voters, Bootstrap: true}
+	options := badger.DefaultOptions(filepath.Join(t.TempDir(), "too-small")).
+		WithMemTableSize(2 << 20).WithValueThreshold(1024).WithLogger(nil)
+	_, err := Open(options, config, cluster.network)
+	require.ErrorContains(t, err, "memtable too small")
+
+	a := cluster.start(t, "a")
+	b := cluster.start(t, "b")
+	cluster.start(t, "c")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	batch := Command{ID: "batch"}
+	for i := range MaxMutations {
+		key := []byte(fmt.Sprintf("batch-%d", i))
+		batch.Mutations = append(batch.Mutations, Mutation{Key: key, Value: key})
+	}
+	tooMany := Command{ID: "invalid", Mutations: append(batch.Mutations, Mutation{Key: []byte("extra")})}
+	_, err = a.Submit(ctx, tooMany)
+	require.ErrorContains(t, err, "mutations")
+	slot, err := a.Submit(ctx, batch)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), slot)
+
+	_, err = b.CatchUp(ctx)
+	require.NoError(t, err)
+	for _, mutation := range batch.Mutations {
+		value, err := b.Get(mutation.Key)
+		require.NoError(t, err)
+		require.Equal(t, mutation.Value, value)
+	}
+}

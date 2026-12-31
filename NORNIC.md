@@ -85,3 +85,16 @@ previous replacement pin.
 
 The import change requires no store migration. Reopen existing HBDB stores with
 the same paths and options, including the same key for encrypted stores.
+
+
+## Embedded replication
+
+NornicDB’s embedded journal worker batches a single FIFO and drains admitted
+writes on shutdown. NornicDB retains the graph adapter, physical WAL format,
+and existing cluster configuration.
+
+An application can also opt into an independent replicated HBDB KV group.
+Any voter accepts submissions through the Paxos API and a majority chooses
+each ordered slot. Each voter publishes its contiguous applied revision on
+its own durable HBDB volume. See the [deployment guide and write path
+diagrams](docs/replication/paxos.md).

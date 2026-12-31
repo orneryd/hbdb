@@ -86,3 +86,45 @@ candidate). Published creates retained the same roughly 10 ms cadence.
 The measurements showed no regression on these fixtures. Both CPU profiles
 were dominated by runtime wake/wait and file syscalls.
 [Raw benchmark samples](journal-writer-benchmarks.tsv).
+
+## Full-server failover probe
+
+After building the baseline and candidate consumer worktrees above, build
+the real NornicDB server for each worktree. The build tags disable the
+embedded UI bundle and local inference for this headless test. The fixture
+uses the server’s public Cypher transaction endpoint, separate on-disk
+stores, real peer transports, and SIGKILL during write traffic.
+
+```sh
+(cd "$scratch/baseline" &&
+  go build -tags noui,nolocalllm -o "$scratch/nornic-baseline" ./cmd/nornicdb)
+(cd "$scratch/candidate" &&
+  go build -tags noui,nolocalllm -modfile=handoff.mod \
+    -o "$scratch/nornic-candidate" ./cmd/nornicdb)
+
+python3 "$hbdb/docs/replication/check-server-failover.py" \
+  "$scratch/nornic-baseline" "$scratch/servers-baseline"
+python3 "$hbdb/docs/replication/check-server-failover.py" \
+  "$scratch/nornic-candidate" "$scratch/servers-candidate"
+```
+
+The fixture writes a prefix and waits for convergence before killing the
+leader under load. It verifies client-acknowledged IDs on the replacement
+leader, writes against that leader, restarts the old node on its original
+directory, and verifies catch-up. For HA async, the required prefix excludes
+acknowledgments for writes that the standby may not yet have received. For
+HA quorum, the standby must retain the in-flight acknowledged prefix.
+A blocked mode yields a nonzero exit. Run the commands independently when
+collecting both histories.
+
+| Mode | Baseline and candidate observations |
+| --- | --- |
+| Standalone | Both restarted with every acknowledged record. The candidate retained 13 writes acknowledged during the kill window. |
+| HA async | Both preserved the confirmed standby prefix. Promotion was refused because the primary data and schema had no verified cut. Rejoin after promotion was blocked. |
+| HA quorum | Both standbys retained all acknowledged records from the kill window. The candidate retained all five. Both refused promotion under the same verification guard. Rejoin after promotion was blocked. |
+| Raft | Four runs per build passed acknowledged-write checks after a new-term write and old-node rejoin. Both builds also reproduced a transient case where the replacement leader had one fewer visible record before accepting a write in its term. The record appeared after that write. |
+| Multi-region | Neither build elected a local leader in the three-voter region. The real transport rejected incoming vote requests because the outer multi-region runtime did not register the Raft handler. Primary loss and catch-up could not be exercised. |
+
+The HA guard and missing multi-region handler reproduce without the HBDB
+worker. The worker does not bypass either safety or lifecycle behavior.
+[Recorded probe outcomes](server-failover-results.jsonl).

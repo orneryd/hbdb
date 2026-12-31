@@ -89,9 +89,9 @@ the same paths and options, including the same key for encrypted stores.
 
 ## Embedded replication
 
-HBDB owns the embedded journal’s FIFO, batching, flush barriers, and shutdown
-admission. NornicDB retains the graph adapter, physical WAL codec and sync
-implementation, and existing cluster configuration. [Journal path and lifecycle](docs/replication/embedded-journal-writer.md).
+HBDB owns the embedded journal’s FIFO, batching, flush barriers, shutdown
+admission, and physical WAL files. NornicDB retains the graph adapter, frame
+codec, sync policy, segment manifest policy, and existing cluster configuration. [Journal path and lifecycle](docs/replication/embedded-journal-writer.md).
 
 An application can also opt into an independent replicated HBDB KV group.
 Any voter accepts submissions through the Paxos API and a majority chooses

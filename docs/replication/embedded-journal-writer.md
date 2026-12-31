@@ -1,8 +1,8 @@
 # Embedded replication journal writer
 
 HBDB owns the replication journal’s bounded FIFO, batch threshold, timer,
-flush barriers, and admission seal. NornicDB owns graph commands, on-disk
-WAL encoding, the physical sync operation, and publication outcomes. The
+flush barriers, admission seal, and physical WAL files. NornicDB owns graph
+commands, WAL encoding, sync policy, and publication outcomes. The
 adapter still uses the 1,000-entry queue, 100-entry batch threshold, and 10 ms
 flush interval.
 
@@ -11,11 +11,13 @@ flowchart TB
     Apply["NornicDB ApplyCommand"] --> Enqueue["HBDB journal FIFO"]
     Flush["NornicDB FlushWAL"] --> Enqueue
     Enqueue --> Batch["HBDB batch scheduler"]
-    Batch --> Append["NornicDB WAL append and projection"]
+    Batch --> Codec["NornicDB encodes frame and owns sequence"]
+    Codec --> Append["HBDB buffers and writes exact frame bytes"]
     Append --> Barrier["HBDB releases flush barrier"]
-    Barrier --> Sync["NornicDB physically syncs WAL"]
+    Barrier --> Policy["NornicDB requests sync under its existing policy"]
+    Policy --> Sync["HBDB serializes fsync on the captured file"]
     Close["Close seals admission"] --> Drain["HBDB drains accepted entries"]
-    Drain --> File["NornicDB closes WAL after writer exits"]
+    Drain --> File["HBDB releases the append handle after the writer exits"]
 ```
 
 Flush holds its admission until the batch containing the barrier completes
@@ -145,10 +147,9 @@ worker. The worker does not bypass either safety or lifecycle behavior.
 
 ## FIFO admission and flush handoff evidence
 
-The updated consumer removes the NornicDB queue lock and its special barrier
+The admission handoff removed the NornicDB queue lock and its special barrier
 request. It calls HBDB `JournalWriter.Enqueue`, `Flush`, and `CloseAdmission`
-from the original paths. Its native WAL append and sync implementations
-remain the same. The real-server matrix on this revision again recovered
+from the original paths. That handoff kept the native WAL append and sync implementations within NornicDB. The real-server matrix on this revision again recovered
 every standalone acknowledgment and passed Raft leader replacement and
 rejoin. HA standby retained the required prefixes, including all four
 quorum acknowledgments from the crash window. The same HA promotion and
@@ -180,3 +181,59 @@ candidate range (146–561 µs). Both queued benchmarks reported the same
 median allocation count between builds. Separate CPU profiles were dominated
 by runtime thread wakeups and system calls. This evidence leaves queued-write
 performance parity unqualified. [Raw paired samples](journal-admission-benchmarks.tsv).
+
+
+## Physical WAL handoff
+
+The next handoff moves the append handle, 64 KiB buffer, sticky buffer failure
+state, physical fsync gate, directory sync, and compaction replacement file
+into the HBDB WAL-file package. It adopts the same append mode, permissions,
+and active filename supplied by the caller. NornicDB still orders records and
+chooses the sync cadence, recovery cut, segment names, retention, and manifest
+updates. It also retains the frame codec and encryption configuration, so
+upgrade and rollback use the existing journal format.
+
+During normal sync the WAL drains the buffer and captures the handle under
+NornicDB's WAL lock. HBDB serializes the physical sync on that captured handle
+after the outer lock releases. NornicDB still distinguishes a known retired
+segment from an active handle error. The file replacement path flushes, syncs
+and closes the private rewrite before publishing it, then uses the same
+directory sync and manifest ordering as before.
+
+
+### Validation
+
+The NornicDB consumer patch targets the same source revision as the journal
+handoff. Its existing replication and storage suites exercise the ordinary
+writer and recovery paths, including sync during rotation, failed sync on a
+live handle, truncation, snapshots, and pending durable acknowledgments.
+The cross-build process-kill fixture recovered all 137 records in each of
+eight post-sync plaintext/encrypted writer and reader combinations.
+
+The real server probe again passed standalone restart and Raft failover with
+old-node rejoin. The HA standbys retained the required prefixes, including
+all five candidate quorum acknowledgments from the kill window. The existing
+HA promotion guard and multi-region vote-handler blocker remain.
+
+### Quiet-window queued-write benchmark
+
+The Linux comparison uses AMD Ryzen 5 3600, ext4 on a Samsung SSD 860,
+Go 1.27.4 and cgo disabled. Both binaries run against the same pinned
+NornicDB revision. The previous binary uses HBDB `147ed08916a76a4182a69bd4b63716fe9ae87a17`.
+The candidate adds the physical file handoff. Both binaries had four Go
+processors bound to the same two physical cores and their SMT siblings.
+The five-second preflight measured at most 9.46% background activity on
+those CPUs and 5.38% disk busy time. A sample after the benchmark and CPU
+profiles measured 11.36% disk busy time.
+
+Ten alternating runs per build use the actual NornicDB queued-create
+benchmark with 30,000 writes per run. Both builds use the same WAL settings and write to the local SSD.
+
+| Queued create | Median | Observed range | Allocations/op |
+| --- | ---: | ---: | ---: |
+| Previous journal owner | 50.48 µs/op | 47.84–52.28 µs/op | 207 |
+| HBDB physical WAL owner | 49.04 µs/op | 47.25–52.46 µs/op | 207 |
+
+The ranges overlap. This comparison shows no regression for the measured
+queued-write fixture. The separate CPU profiles were collected after the
+timed runs. See [raw queued-write samples](physical-wal-queued-benchmarks.tsv) and the [host load samples](physical-wal-host-load.jsonl).

@@ -237,3 +237,9 @@ benchmark with 30,000 writes per run. Both builds use the same WAL settings and 
 The ranges overlap. This comparison shows no regression for the measured
 queued-write fixture. The separate CPU profiles were collected after the
 timed runs. See [raw queued-write samples](physical-wal-queued-benchmarks.tsv) and the [host load samples](physical-wal-host-load.jsonl).
+
+## Graph write-behind coordination
+
+The integration also delegates graph write-behind queue and drain
+coordination to HBDB. The graph visibility and acknowledgement policy still
+live in NornicDB. See the [write-behind architecture and verification](embedded-write-behind.md).

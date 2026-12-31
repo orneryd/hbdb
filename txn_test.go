@@ -56,6 +56,33 @@ func TestTxnSetStringSharesPendingWrites(t *testing.T) {
 	})
 }
 
+func TestTxnReserveWritesPreservesReadsAndPendingEntries(t *testing.T) {
+	runBadgerTest(t, nil, func(t *testing.T, db *DB) {
+		key := []byte("source")
+		require.NoError(t, db.Update(func(tx *Txn) error {
+			return tx.Set(key, []byte("before"))
+		}))
+		tx := db.NewTransaction(true)
+		defer tx.Discard()
+
+		_, err := tx.Get(key)
+		require.NoError(t, err)
+		tx.ReserveWrites(16000)
+		require.NoError(t, tx.SetString("pending", []byte("kept")))
+		tx.ReserveWrites(32000)
+		item, err := tx.Get([]byte("pending"))
+		require.NoError(t, err)
+		actual, err := item.ValueCopy(nil)
+		require.NoError(t, err)
+		require.Equal(t, []byte("kept"), actual)
+
+		require.NoError(t, db.Update(func(peer *Txn) error {
+			return peer.Set(key, []byte("after"))
+		}))
+		require.ErrorIs(t, tx.Commit(), ErrConflict)
+	})
+}
+
 func TestTxnSimple(t *testing.T) {
 	runBadgerTest(t, nil, func(t *testing.T, db *DB) {
 		txn := db.NewTransaction(true)
@@ -976,4 +1003,27 @@ func TestConflict(t *testing.T) {
 	t.Run("ItrSeek", func(t *testing.T) {
 		runTest(t, testAndSetItr)
 	})
+}
+
+func TestConflictHistoryReleasesRetiredMaps(t *testing.T) {
+	oracle := oracle{
+		isManaged: true, detectConflicts: true, discardTs: 3,
+		committedTxns: []committedTxn{
+			{ts: 2, conflictKeys: map[uint64]struct{}{10: {}}},
+			{ts: 3, conflictKeys: map[uint64]struct{}{20: {}}},
+			{ts: 4, conflictKeys: map[uint64]struct{}{30: {}}},
+		},
+	}
+	history := oracle.committedTxns
+	oracle.cleanupCommittedTransactions()
+	require.Len(t, oracle.committedTxns, 1)
+	require.Equal(t, uint64(4), history[0].ts)
+	require.True(t, oracle.hasConflict(&Txn{readTs: 3, reads: []uint64{30}}))
+	require.False(t, oracle.hasConflict(&Txn{readTs: 3, reads: []uint64{10, 20}}))
+	require.Zero(t, history[1])
+	require.Zero(t, history[2])
+
+	oracle.setDiscardTs(4)
+	require.Empty(t, oracle.committedTxns)
+	require.Zero(t, history[0])
 }

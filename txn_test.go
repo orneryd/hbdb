@@ -1018,12 +1018,73 @@ func TestConflictHistoryReleasesRetiredMaps(t *testing.T) {
 	oracle.cleanupCommittedTransactions()
 	require.Len(t, oracle.committedTxns, 1)
 	require.Equal(t, uint64(4), history[0].ts)
-	require.True(t, oracle.hasConflict(&Txn{readTs: 3, reads: []uint64{30}}))
-	require.False(t, oracle.hasConflict(&Txn{readTs: 3, reads: []uint64{10, 20}}))
+	require.True(t, oracle.hasConflict(&Txn{readTs: 3, reads: []uint64{30}}, nil))
+	require.False(t, oracle.hasConflict(&Txn{readTs: 3, reads: []uint64{10, 20}}, nil))
 	require.Zero(t, history[1])
 	require.Zero(t, history[2])
 
 	oracle.setDiscardTs(4)
 	require.Empty(t, oracle.committedTxns)
 	require.Zero(t, history[0])
+}
+
+// Both paths must certify the same read set against the current commit
+// history, even when commits were published after preparing the membership.
+func TestReadMembershipMakesTheSameConflictDecision(t *testing.T) {
+	orc := &oracle{}
+	txn := &Txn{readTs: 10, reads: make([]uint64, 512)}
+	for i := range txn.reads {
+		txn.reads[i] = uint64(i + 1)
+	}
+	require.Nil(t, orc.prepareReadMembership(txn))
+	orc.committedTxns = make([]committedTxn, 128)
+	orc.conflictHistoryLength.Store(int64(len(orc.committedTxns)))
+	reads := orc.prepareReadMembership(txn)
+	require.Len(t, reads, len(txn.reads))
+
+	orc.committedTxns[0] = committedTxn{ts: 10, conflictKeys: map[uint64]struct{}{1: {}}}
+	orc.committedTxns[127] = committedTxn{ts: 11, conflictKeys: map[uint64]struct{}{513: {}}}
+	require.False(t, orc.hasConflict(txn, reads))
+	require.False(t, orc.hasConflict(txn, nil))
+	orc.committedTxns = append(orc.committedTxns, committedTxn{ts: 12, conflictKeys: map[uint64]struct{}{512: {}}})
+	require.True(t, orc.hasConflict(txn, reads))
+	require.True(t, orc.hasConflict(txn, nil))
+
+	// A large writer also uses the slice direction when that is cheaper.
+	collision := make(map[uint64]struct{}, 600)
+	for i := 0; i < 600; i++ {
+		collision[uint64(512+i)] = struct{}{}
+	}
+	orc.committedTxns[128].conflictKeys = collision
+	require.True(t, orc.hasConflict(txn, reads))
+	require.True(t, orc.hasConflict(txn, nil))
+}
+
+func BenchmarkConflictComparisonAfterManyCommits(b *testing.B) {
+	orc := &oracle{}
+	txn := &Txn{reads: make([]uint64, 40001)}
+	for i := range txn.reads {
+		txn.reads[i] = uint64(i + 1)
+	}
+	for i := range 25525 {
+		orc.committedTxns = append(orc.committedTxns, committedTxn{
+			ts: uint64(i + 1), conflictKeys: map[uint64]struct{}{uint64(50000 + i): {}},
+		})
+	}
+	orc.conflictHistoryLength.Store(int64(len(orc.committedTxns)))
+	b.Run("slice_cross_history", func(b *testing.B) {
+		for range b.N {
+			if orc.hasConflict(txn, nil) {
+				b.Fatal("unexpected conflict")
+			}
+		}
+	})
+	b.Run("prepared_membership", func(b *testing.B) {
+		for range b.N {
+			reads := orc.prepareReadMembership(txn)
+			if orc.hasConflict(txn, reads) {
+				b.Fatal("unexpected conflict")
+			}
+		}
+	})
 }

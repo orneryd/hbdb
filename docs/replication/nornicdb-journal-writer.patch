@@ -1,45 +1,80 @@
+diff --git a/pkg/replication/command_capacity_test.go b/pkg/replication/command_capacity_test.go
+index 2cd9b284f..94fc85d9c 100644
+--- a/pkg/replication/command_capacity_test.go
++++ b/pkg/replication/command_capacity_test.go
+@@ -40 +40 @@ func TestAcceptedCommandCapacityRejectsBeforeQueueOwnership(t *testing.T) {
+-	require.Empty(t, adapter.walQueue)
++	require.Zero(t, adapter.journalWriter.Queued())
 diff --git a/pkg/replication/retired_container_memory_test.go b/pkg/replication/retired_container_memory_test.go
-index 372c1273e..4ca804a6e 100644
+index 372c1273e..798179602 100644
 --- a/pkg/replication/retired_container_memory_test.go
 +++ b/pkg/replication/retired_container_memory_test.go
 @@ -5,0 +6 @@ import (
 +	"time"
-@@ -7,0 +9 @@ import (
+@@ -8 +9 @@ import (
+-	"github.com/orneryd/nornicdb/pkg/storage"
 +	hbdbreplication "github.com/orneryd/hbdb/replication"
-@@ -30,0 +33,3 @@ func TestRetiredReplicationBatchCollectible(t *testing.T) {
-+	queue := make(chan *walWriteRequest, 1)
-+	writer, err := hbdbreplication.NewJournalWriter(queue, 1, time.Hour)
-+	require.NoError(t, err)
-@@ -33 +38,2 @@ func TestRetiredReplicationBatchCollectible(t *testing.T) {
+@@ -27 +28 @@ func TestRetiredReplicationBatchCollectible(t *testing.T) {
+-	wal, err := storage.NewWAL(t.TempDir(), nil)
++	writer, err := hbdbreplication.NewJournalWriter[*walWriteRequest](1, 1, time.Hour)
+@@ -29,2 +29,0 @@ func TestRetiredReplicationBatchCollectible(t *testing.T) {
+-	t.Cleanup(func() { _ = wal.Close() })
+-	owner := &StorageAdapter{wal: wal}
+@@ -32,2 +31 @@ func TestRetiredReplicationBatchCollectible(t *testing.T) {
+-		request := &walWriteRequest{barrier: true, done: make(chan walCompletion, 1)}
 -		owner.walBatch = []*walWriteRequest{request}
-+		queue <- request
-+		close(queue)
-@@ -35 +41 @@ func TestRetiredReplicationBatchCollectible(t *testing.T) {
++		request := &walWriteRequest{done: make(chan walCompletion, 1)}
+@@ -35,2 +33,9 @@ func TestRetiredReplicationBatchCollectible(t *testing.T) {
 -		owner.flushWALBatch(false)
-+		writer.Run(nil, owner.flushWALBatch)
-@@ -40,0 +47 @@ func TestRetiredReplicationBatchCollectible(t *testing.T) {
+-		require.Equal(t, wal.Sequence(), (<-request.done).position)
++		require.NoError(t, writer.Enqueue(request))
++		writer.CloseAdmission()
++		stop := make(chan struct{})
++		close(stop)
++		writer.Run(stop, func(batch []*walWriteRequest) {
++			require.Len(t, batch, 1)
++			batch[0].complete(walCompletion{position: 1})
++		}, nil)
++		require.Equal(t, uint64(1), (<-request.done).position)
+@@ -41 +46 @@ func TestRetiredReplicationBatchCollectible(t *testing.T) {
+-	runtime.KeepAlive(owner)
 +	runtime.KeepAlive(writer)
 diff --git a/pkg/replication/storage_adapter.go b/pkg/replication/storage_adapter.go
-index 5f2f812ba..648bb8dfc 100644
+index 5f2f812ba..fecbb8717 100644
 --- a/pkg/replication/storage_adapter.go
 +++ b/pkg/replication/storage_adapter.go
 @@ -14,0 +15 @@ import (
 +	hbdbreplication "github.com/orneryd/hbdb/replication"
-@@ -53,3 +54,2 @@ type StorageAdapter struct {
+@@ -23,6 +23,0 @@ type StorageAdapter struct {
+-	// calls seals WAL producer/barrier ingress before the writer stop. Close waits
+-	// owned queue/I/O admissions, never foreign native application/listeners. The worker
+-	// never takes this lock, so admitted barriers can finish before sealing.
+-	calls  sync.RWMutex
+-	sealed bool
+-
+@@ -53,3 +48 @@ type StorageAdapter struct {
 -	walQueue   chan *walWriteRequest
 -	walBatch   []*walWriteRequest
 -	walBatchMu sync.Mutex
-+	walQueue      chan *walWriteRequest
 +	journalWriter *hbdbreplication.JournalWriter[*walWriteRequest]
-@@ -126,0 +127,7 @@ func NewStorageAdapterWithWALKey(engine storage.Engine, walDir string, key []byt
+@@ -60,0 +54,2 @@ type StorageAdapter struct {
++const replicationWALQueueCapacity = 1000
++
+@@ -78,6 +72,0 @@ type walWriteRequest struct {
+-
+-	// barrier marks a sentinel request. flushWALBatch does not append a
+-	// barrier to the WAL but does signal done once the surrounding batch
+-	// completes. Used by FlushWAL to deterministically wait for every
+-	// previously-queued request to drain without sleeping.
+-	barrier bool
+@@ -126,0 +116,6 @@ func NewStorageAdapterWithWALKey(engine storage.Engine, walDir string, key []byt
 +	// Preserve the existing bounded queue and flush policy.
-+	queue := make(chan *walWriteRequest, 1000)
-+	writer, err := hbdbreplication.NewJournalWriter(queue, 100, 10*time.Millisecond)
++	writer, err := hbdbreplication.NewJournalWriter[*walWriteRequest](replicationWALQueueCapacity, 100, 10*time.Millisecond)
 +	if err != nil {
 +		return nil, err
 +	}
 +
-@@ -140,6 +147,6 @@ func NewStorageAdapterWithWALKey(engine storage.Engine, walDir string, key []byt
+@@ -140,6 +135,5 @@ func NewStorageAdapterWithWALKey(engine storage.Engine, walDir string, key []byt
 -		engine:   engine,
 -		wal:      wal,
 -		walDir:   walDir,
@@ -50,9 +85,15 @@ index 5f2f812ba..648bb8dfc 100644
 +		wal:           wal,
 +		walDir:        walDir,
 +		walKey:        append([]byte(nil), key...),
-+		walQueue:      queue,
 +		journalWriter: writer,
-@@ -395,26 +402 @@ func (a *StorageAdapter) walWriterLoop() {
+@@ -363,3 +357 @@ func (a *StorageAdapter) enqueueWAL(req *walWriteRequest) error {
+-	a.calls.RLock()
+-	defer a.calls.RUnlock()
+-	if a.sealed {
++	if err := a.journalWriter.Enqueue(req); err != nil {
+@@ -368 +359,0 @@ func (a *StorageAdapter) enqueueWAL(req *walWriteRequest) error {
+-	a.walQueue <- req
+@@ -395,26 +386 @@ func (a *StorageAdapter) walWriterLoop() {
 -	ticker := time.NewTicker(10 * time.Millisecond) // Batch interval
 -	defer ticker.Stop()
 -
@@ -79,8 +120,8 @@ index 5f2f812ba..648bb8dfc 100644
 -			a.flushWALBatch(false)
 -		}
 -	}
-+	a.journalWriter.Run(a.work.Context().Done(), a.flushWALBatch)
-@@ -423,25 +405,2 @@ func (a *StorageAdapter) walWriterLoop() {
++	a.journalWriter.Run(a.work.Context().Done(), a.flushWALBatch, a.work.Err)
+@@ -423,25 +389,2 @@ func (a *StorageAdapter) walWriterLoop() {
 -// flushWALBatch writes all pending WAL entries.
 -// Uses individual appends but processes them in a batch to reduce lock contention.
 -func (a *StorageAdapter) flushWALBatch(drain bool) {
@@ -108,21 +149,115 @@ index 5f2f812ba..648bb8dfc 100644
 -
 +// flushWALBatch appends one nonempty FIFO batch and completes its requests.
 +func (a *StorageAdapter) flushWALBatch(batch []*walWriteRequest) {
+@@ -452,3 +394,0 @@ func (a *StorageAdapter) flushWALBatch(drain bool) {
+-		if req.barrier {
+-			continue
+-		}
+@@ -467,12 +406,0 @@ func (a *StorageAdapter) flushWALBatch(drain bool) {
+-	// Release any barrier waiters now that every real entry in the
+-	// batch has been appended and walPosition has been updated.
+-	for _, req := range batch {
+-		if !req.barrier {
+-			continue
+-		}
+-		if err := a.work.Err(); err != nil {
+-			req.complete(walCompletion{err: err})
+-		} else {
+-			req.complete(walCompletion{position: currentPos})
+-		}
+-	}
+@@ -495,3 +423,2 @@ func (a *StorageAdapter) FlushWAL() error {
+-	a.calls.RLock()
+-	defer a.calls.RUnlock()
+-	if a.sealed {
++	appendErr, syncErr := a.journalWriter.Flush(a.syncWAL)
++	if appendErr == hbdbreplication.ErrJournalClosed {
+@@ -500,20 +427,2 @@ func (a *StorageAdapter) FlushWAL() error {
+-
+-	// Build a sentinel write request. barrier=true tells flushWALBatch
+-	// to skip the WAL append for this entry but still complete after
+-	// the surrounding batch completes — so the writer goroutine drives
+-	// the synchronization without us touching its channels directly.
+-	barrier := &walWriteRequest{
+-		done:    make(chan walCompletion, 1),
+-		barrier: true,
+-	}
+-
+-	// The admission keeps the writer running until this barrier returns.
+-	// Ingress cannot be sealed and the worker cannot stop while calls.RLock is held.
+-	a.walQueue <- barrier
+-
+-	// Wait for the writer goroutine to flush the batch containing the
+-	// barrier. The outcome is signaled inside flushWALBatch after the WAL
+-	// append completes, so by the time we read it every prior request is
+-	// also persisted. FlushWAL keeps its existing unbounded barrier policy.
+-	if outcome := <-barrier.done; outcome.err != nil {
+-		return localizedError(localization.ReplicationStorageFlushWALFailed(outcome.err), outcome.err)
++	if appendErr != nil {
++		return localizedError(localization.ReplicationStorageFlushWALFailed(appendErr), appendErr)
+@@ -520,0 +430,2 @@ func (a *StorageAdapter) FlushWAL() error {
++	return syncErr
++}
+@@ -521,0 +433 @@ func (a *StorageAdapter) FlushWAL() error {
++func (a *StorageAdapter) syncWAL() error {
+@@ -537,3 +449,3 @@ func (a *StorageAdapter) Close() error {
+-	a.calls.Lock()
+-	a.sealed = true
+-	a.calls.Unlock()
++	if a.journalWriter != nil {
++		a.journalWriter.CloseAdmission()
++	}
+diff --git a/pkg/replication/storage_adapter_admission_test.go b/pkg/replication/storage_adapter_admission_test.go
+index ce2e4a291..efcb696f7 100644
+--- a/pkg/replication/storage_adapter_admission_test.go
++++ b/pkg/replication/storage_adapter_admission_test.go
+@@ -59,0 +60,3 @@ func TestStorageAdapterCloseJoinsOwnedBarrierIO(t *testing.T) {
++	require.Eventually(t, func() bool {
++		return a.journalWriter.Queued() == 0 && a.journalWriter.Pending() == 0
++	}, 5*time.Second, time.Millisecond, "the worker must be blocked in physical append")
+@@ -62,6 +65,2 @@ func TestStorageAdapterCloseJoinsOwnedBarrierIO(t *testing.T) {
+-		if a.calls.TryLock() {
+-			a.calls.Unlock()
+-			return false
+-		}
+-		return true
+-	}, 5*time.Second, time.Millisecond, "barrier must hold its actual admission while physical I/O is blocked")
++		return a.journalWriter.Queued() == 1
++	}, 5*time.Second, time.Millisecond, "the admitted barrier must wait behind the blocked append")
 diff --git a/pkg/replication/storage_adapter_close_backlog_test.go b/pkg/replication/storage_adapter_close_backlog_test.go
-index f6b4168ee..1814741d8 100644
+index f6b4168ee..ac4bfb3f4 100644
 --- a/pkg/replication/storage_adapter_close_backlog_test.go
 +++ b/pkg/replication/storage_adapter_close_backlog_test.go
 @@ -32,3 +32 @@ func TestStorageAdapterClosePersistsAlreadyAcceptedQueue(t *testing.T) {
 -		a.walBatchMu.Lock()
 -		defer a.walBatchMu.Unlock()
 -		return len(a.walBatch) == 0 && len(a.walQueue) > 0
-+		return a.journalWriter.Pending() == 0 && len(a.walQueue) > 0
++		return a.journalWriter.Pending() == 0 && a.journalWriter.Queued() > 0
+@@ -36 +34 @@ func TestStorageAdapterClosePersistsAlreadyAcceptedQueue(t *testing.T) {
+-	pendingAtStop := len(a.walQueue)
++	pendingAtStop := a.journalWriter.Queued()
+@@ -63 +61 @@ func TestStorageAdapterClosePersistsAlreadyAcceptedQueue(t *testing.T) {
+-	require.Empty(t, a.walQueue, "graceful Close must consume already-accepted replication records")
++	require.Zero(t, a.journalWriter.Queued(), "graceful Close must consume already-accepted replication records")
 diff --git a/pkg/replication/storage_adapter_leader_order_test.go b/pkg/replication/storage_adapter_leader_order_test.go
-index 99f544b62..3277668ec 100644
+index 99f544b62..64626a372 100644
 --- a/pkg/replication/storage_adapter_leader_order_test.go
 +++ b/pkg/replication/storage_adapter_leader_order_test.go
 @@ -29,3 +29 @@ func TestStorageAdapterLeaderBackpressureReplaysExactNativeState(t *testing.T) {
 -		a.walBatchMu.Lock()
 -		defer a.walBatchMu.Unlock()
 -		return len(a.walQueue) == 0 && len(a.walBatch) == 0
-+		return len(a.walQueue) == 0 && a.journalWriter.Pending() == 0
++		return a.journalWriter.Queued() == 0 && a.journalWriter.Pending() == 0
+@@ -36 +34 @@ func TestStorageAdapterLeaderBackpressureReplaysExactNativeState(t *testing.T) {
+-	require.Equal(t, 1000, len(a.walQueue))
++	require.Equal(t, 1000, a.journalWriter.Queued())
+diff --git a/pkg/replication/storage_adapter_publication_order_test.go b/pkg/replication/storage_adapter_publication_order_test.go
+index 9e4c91474..0746bda96 100644
+--- a/pkg/replication/storage_adapter_publication_order_test.go
++++ b/pkg/replication/storage_adapter_publication_order_test.go
+@@ -27 +27 @@ func TestStorageAdapterOverflowKeepsPublishedPositionsOrdered(t *testing.T) {
+-	free := cap(a.walQueue) - len(a.walQueue)
++	free := replicationWALQueueCapacity - a.journalWriter.Queued()
+@@ -31 +31 @@ func TestStorageAdapterOverflowKeepsPublishedPositionsOrdered(t *testing.T) {
+-	require.Equal(t, cap(a.walQueue), len(a.walQueue))
++	require.Equal(t, replicationWALQueueCapacity, a.journalWriter.Queued())

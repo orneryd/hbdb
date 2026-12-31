@@ -1,15 +1,29 @@
 # Embedded replication journal writer
 
-The first handoff moves replication journal FIFO collection, batch scheduling,
-and shutdown drain into HBDB. NornicDB owns graph commands, admission, on-disk
-WAL encoding, disk sync, and publication outcomes. Its adapter passes the
-existing 1,000-entry queue, 100-entry batch threshold, and 10 ms flush interval
-to the embedded writer.
+HBDB owns the replication journal’s bounded FIFO, batch threshold, timer,
+flush barriers, and admission seal. NornicDB owns graph commands, on-disk
+WAL encoding, the physical sync operation, and publication outcomes. The
+adapter still uses the 1,000-entry queue, 100-entry batch threshold, and 10 ms
+flush interval.
 
-The writer invokes one synchronous append callback at a time. The consumer
-keeps completion and barrier policy in that callback. It seals producer
-admission and joins in-flight sends before signaling the writer to drain. The
-caller joins the writer before closing the journal.
+```mermaid
+flowchart TB
+    Apply["NornicDB ApplyCommand"] --> Enqueue["HBDB journal FIFO"]
+    Flush["NornicDB FlushWAL"] --> Enqueue
+    Enqueue --> Batch["HBDB batch scheduler"]
+    Batch --> Append["NornicDB WAL append and projection"]
+    Append --> Barrier["HBDB releases flush barrier"]
+    Barrier --> Sync["NornicDB physically syncs WAL"]
+    Close["Close seals admission"] --> Drain["HBDB drains accepted entries"]
+    Drain --> File["NornicDB closes WAL after writer exits"]
+```
+
+Flush holds its admission until the batch containing the barrier completes
+and its physical sync callback returns. A retained append failure prevents
+sync and is returned through the existing error path. A physical sync
+failure keeps its separate return path. Shutdown waits for these admitted
+flushes and then drains queued writes. Graph-native work and listeners run
+outside this gate, so a listener can close the owner without deadlocking.
 
 The [integration patch](nornicdb-journal-writer.patch) targets NornicDB commit
 `04a8e161b6025023bb4eabc26b27b90932eaa7c3`. Both verification binaries keep the
@@ -71,9 +85,9 @@ published benchmark waits for the command's own journal position. Both use
 a real replication WAL and a memory graph engine. They isolate journal
 scheduling from changes to the graph storage engine.
 
-## Recorded results
+## Initial handoff results
 
-Eight alternating samples per build on Apple M2 Max, macOS arm64, Go 1.27.4.
+These samples are from the initial batching-only handoff, before the FIFO admission and barriers moved. Eight alternating samples per build ran on Apple M2 Max, macOS arm64, Go 1.27.4.
 All eight crash/reopen combinations recovered and replayed all 137 records.
 
 | Replication adapter workload | Baseline median | HBDB writer median | Baseline allocations/op | HBDB allocations/op |
@@ -128,3 +142,41 @@ collecting both histories.
 The HA guard and missing multi-region handler reproduce without the HBDB
 worker. The worker does not bypass either safety or lifecycle behavior.
 [Recorded probe outcomes](server-failover-results.jsonl).
+
+## FIFO admission and flush handoff evidence
+
+The updated consumer removes the NornicDB queue lock and its special barrier
+request. It calls HBDB `JournalWriter.Enqueue`, `Flush`, and `CloseAdmission`
+from the original paths. Its native WAL append and sync implementations
+remain the same. The real-server matrix on this revision again recovered
+every standalone acknowledgment and passed Raft leader replacement and
+rejoin. HA standby retained the required prefixes, including all four
+quorum acknowledgments from the crash window. The same HA promotion and
+multi-region election blockers remain. The journal format also passed all
+eight plaintext and encrypted post-sync process-kill pairings in both
+directions against the previous draft.
+
+### Compare performance against the previous draft
+
+Use HBDB revision `a254805fab9e951fb50bf0c731d03f71a0630d4e` and its matching
+NornicDB integration patch for the previous binary. Use the current revision
+and its matching patch for the candidate. Both consumer worktrees start at
+NornicDB `04a8e161b6025023bb4eabc26b27b90932eaa7c3`. In both worktrees copy
+[journal_flush_bench_test.go.txt](journal_flush_bench_test.go.txt) into
+`pkg/replication/journal_flush_bench_test.go` before compiling the test binaries.
+One flush iteration submits eight writes through `ApplyCommand` and waits for the adapter’s explicit `FlushWAL`.
+
+| Workload | Previous median | Candidate median | Sampling |
+| --- | ---: | ---: | --- |
+| Explicit flush (eight writes and a sync) | 23.55 ms | 23.91 ms | `GOMAXPROCS=4`, 350 ms runs |
+| Published create | 10.38 ms | 10.23 ms | `GOMAXPROCS=4`, 350 ms runs |
+| Queued create | 182.69 µs | 280.44 µs | `GOMAXPROCS=4`, 350 ms runs |
+| Queued create recheck | 200.98 µs | 202.05 µs | `GOMAXPROCS=12`, fixed 8,000 writes |
+
+Each row represents eight alternating samples per build on the same Apple
+M2 Max. Other workloads were active on the host. The queued results disagreed
+between sampling protocols, and the fixed-iteration recheck had a wide
+candidate range (146–561 µs). Both queued benchmarks reported the same
+median allocation count between builds. Separate CPU profiles were dominated
+by runtime thread wakeups and system calls. This evidence leaves queued-write
+performance parity unqualified. [Raw paired samples](journal-admission-benchmarks.tsv).

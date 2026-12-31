@@ -17,9 +17,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
-	bpb "github.com/dgraph-io/badger/v4/pb"
-	"github.com/dgraph-io/badger/v4/y"
 	"github.com/dgraph-io/ristretto/v2/z"
+	bpb "github.com/orneryd/hbdb/pb"
+	"github.com/orneryd/hbdb/y"
 )
 
 func keyWithPrefix(prefix string, k int) []byte {

@@ -13,13 +13,13 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/dgraph-io/badger/v4/fb"
-	"github.com/dgraph-io/badger/v4/options"
-	"github.com/dgraph-io/badger/v4/pb"
-	"github.com/dgraph-io/badger/v4/y"
 	"github.com/dgraph-io/ristretto/v2"
 	"github.com/dgraph-io/ristretto/v2/z"
 	"github.com/klauspost/compress/snappy"
+	"github.com/orneryd/hbdb/fb"
+	"github.com/orneryd/hbdb/options"
+	"github.com/orneryd/hbdb/pb"
+	"github.com/orneryd/hbdb/y"
 	"github.com/stretchr/testify/require"
 )
 

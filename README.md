@@ -20,11 +20,10 @@ The package is still `badger`. Your imports have enough problems.
 
 ## Quick start
 
-Use Go 1.24 or newer, as declared in [go.mod](go.mod). Start in an existing Go module or run `go mod init example.com/hbdb-demo` in a new directory. Pin the fork explicitly in the **application's** `go.mod`.
+Use Go 1.24 or newer, as declared in [go.mod](go.mod). Start in an existing Go module or run `go mod init example.com/hbdb-demo` in a new directory. Install the HBDB module in the application.
 
 ```sh
-go mod edit -require=github.com/dgraph-io/badger/v4@v4.9.6
-go mod edit -replace=github.com/dgraph-io/badger/v4=github.com/orneryd/hbdb/v4@v4.0.0-20261229060513-9fcda6623ecc
+go get github.com/orneryd/hbdb@v1.0.0
 ```
 
 Save this as `main.go`, then run `go mod tidy` and `go run .`.
@@ -36,7 +35,7 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/dgraph-io/badger/v4"
+	"github.com/orneryd/hbdb"
 )
 
 func run() error {
@@ -71,7 +70,7 @@ func main() {
 }
 ```
 
-The example uses a persistent, unencrypted store and enables synchronous writes. See the [options guide](NORNIC.md#options-and-defaults) before changing storage formats. A plain `go get github.com/dgraph-io/badger/v4` selects upstream. The repository URL on the right side of the replacement selects HBDB.
+The example uses a persistent, unencrypted store and enables synchronous writes. See the [options guide](NORNIC.md#options-and-defaults) before changing storage formats. For applications using an earlier HBDB replacement pin, see [Migrating to the HBDB module](NORNIC.md#migrating-to-the-hbdb-module).
 
 To build the `badger` CLI from the same revision:
 

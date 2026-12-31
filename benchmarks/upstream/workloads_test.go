@@ -11,8 +11,8 @@ import (
 	"strconv"
 	"testing"
 
-	badger "github.com/dgraph-io/badger/v4"
-	"github.com/dgraph-io/badger/v4/options"
+	badger "github.com/orneryd/hbdb"
+	"github.com/orneryd/hbdb/options"
 )
 
 func check(t testing.TB, err error) {

@@ -8,7 +8,7 @@ package badger
 import (
 	"fmt"
 
-	"github.com/dgraph-io/badger/v4/pb"
+	"github.com/orneryd/hbdb/pb"
 )
 
 // EncryptionAlgorithm selects the cipher for newly written Badger data files.

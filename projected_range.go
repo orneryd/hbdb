@@ -6,8 +6,8 @@ import (
 	"encoding/binary"
 	"fmt"
 
-	"github.com/dgraph-io/badger/v4/pb"
-	"github.com/dgraph-io/badger/v4/y"
+	"github.com/orneryd/hbdb/pb"
+	"github.com/orneryd/hbdb/y"
 )
 
 // ValueRange calls fn with a bounded region of the logical value. A value-log

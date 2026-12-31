@@ -10,8 +10,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/dgraph-io/badger/v4/pb"
-	"github.com/dgraph-io/badger/v4/y"
+	"github.com/orneryd/hbdb/pb"
+	"github.com/orneryd/hbdb/y"
 )
 
 type node struct {

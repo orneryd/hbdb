@@ -24,10 +24,10 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/dgraph-io/badger/v4/pb"
-	"github.com/dgraph-io/badger/v4/skl"
-	"github.com/dgraph-io/badger/v4/y"
 	"github.com/dgraph-io/ristretto/v2/z"
+	"github.com/orneryd/hbdb/pb"
+	"github.com/orneryd/hbdb/skl"
+	"github.com/orneryd/hbdb/y"
 	"golang.org/x/crypto/chacha20poly1305"
 )
 

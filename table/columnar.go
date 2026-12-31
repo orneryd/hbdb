@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/dgraph-io/badger/v4/experimental/columnar"
-	"github.com/dgraph-io/badger/v4/y"
 	"github.com/klauspost/compress/zstd"
+	"github.com/orneryd/hbdb/experimental/columnar"
+	"github.com/orneryd/hbdb/y"
 )
 
 // physicalValueSpans uses the builder's existing entry and footer formats.

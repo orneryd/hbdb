@@ -13,8 +13,8 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/dgraph-io/badger/v4/options"
-	"github.com/dgraph-io/badger/v4/y"
+	"github.com/orneryd/hbdb/options"
+	"github.com/orneryd/hbdb/y"
 	"github.com/stretchr/testify/require"
 )
 

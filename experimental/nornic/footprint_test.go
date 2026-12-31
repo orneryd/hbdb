@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	badger "github.com/dgraph-io/badger/v4"
+	badger "github.com/orneryd/hbdb"
 )
 
 func footprintValues(shape string, n int) []int64 {

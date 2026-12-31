@@ -17,7 +17,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/dgraph-io/badger/v4/y"
+	"github.com/orneryd/hbdb/y"
 )
 
 // AIX flock locks files, not descriptors. So, multiple descriptors cannot

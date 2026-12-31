@@ -17,8 +17,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/dgraph-io/badger/v4/y"
 	"github.com/dgraph-io/ristretto/v2/z"
+	"github.com/orneryd/hbdb/y"
 )
 
 func TestTxnSetStringSharesPendingWrites(t *testing.T) {

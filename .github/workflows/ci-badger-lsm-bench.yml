@@ -73,11 +73,12 @@ jobs:
           go build -o /tmp/lsmbench-head ./integration/lsmbench/
           # Baseline: same harness source compiled against the base checkout,
           # via a scratch module so the import resolves to the old tree.
-          mkdir /tmp/base-mod && cp integration/lsmbench/main.go /tmp/base-mod/
-          cd /tmp/base-mod
+          base_module=$(cd base-checkout && go list -m)
+          base_mod_dir=$(mktemp -d)
+          sed "s|\"github\.com/orneryd/hbdb|\"$base_module|g" integration/lsmbench/main.go > "$base_mod_dir/main.go"
+          cd "$base_mod_dir"
           go mod init lsmbench-base
-          go mod edit -require=github.com/dgraph-io/badger/v4@v4.0.0 \
-            -replace=github.com/dgraph-io/badger/v4="$GITHUB_WORKSPACE/base-checkout"
+          go mod edit -replace="$base_module=$GITHUB_WORKSPACE/base-checkout"
           go mod tidy
           go build -o /tmp/lsmbench-base .
       - if: needs.changes.outputs.code == 'true'

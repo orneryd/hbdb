@@ -8,7 +8,7 @@ package table
 import (
 	"bytes"
 
-	"github.com/dgraph-io/badger/v4/y"
+	"github.com/orneryd/hbdb/y"
 )
 
 // MergeIterator merges multiple iterators.

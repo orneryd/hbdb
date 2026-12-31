@@ -24,14 +24,14 @@ import (
 
 	humanize "github.com/dustin/go-humanize"
 
-	"github.com/dgraph-io/badger/v4/fb"
-	"github.com/dgraph-io/badger/v4/options"
-	"github.com/dgraph-io/badger/v4/pb"
-	"github.com/dgraph-io/badger/v4/skl"
-	"github.com/dgraph-io/badger/v4/table"
-	"github.com/dgraph-io/badger/v4/y"
 	"github.com/dgraph-io/ristretto/v2"
 	"github.com/dgraph-io/ristretto/v2/z"
+	"github.com/orneryd/hbdb/fb"
+	"github.com/orneryd/hbdb/options"
+	"github.com/orneryd/hbdb/pb"
+	"github.com/orneryd/hbdb/skl"
+	"github.com/orneryd/hbdb/table"
+	"github.com/orneryd/hbdb/y"
 )
 
 var (

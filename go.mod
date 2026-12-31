@@ -1,4 +1,4 @@
-module github.com/dgraph-io/badger/v4
+module github.com/orneryd/hbdb
 
 go 1.24.0
 
@@ -31,7 +31,3 @@ require (
 	golang.org/x/crypto v0.41.0
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
-
-retract v4.0.0 // see #1888 and #1889
-
-retract v4.3.0 // see #2113 and #2121

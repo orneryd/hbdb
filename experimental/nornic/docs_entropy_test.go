@@ -17,9 +17,9 @@ import (
 	"testing"
 	"time"
 
-	badger "github.com/dgraph-io/badger/v4"
 	"github.com/klauspost/compress/s2"
 	"github.com/klauspost/compress/zstd"
+	badger "github.com/orneryd/hbdb"
 )
 
 type docsBlock struct {

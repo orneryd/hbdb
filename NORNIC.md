@@ -1,6 +1,6 @@
 # HBDB architecture and options
 
-This guide describes HBDB's current behavior compared with [Badger v4.9.6](https://github.com/dgraph-io/badger/tree/v4.9.6). When assessing a particular NornicDB build, use the replacement version in that build's `go.mod`. Earlier pins have different capabilities.
+This guide describes HBDB's current behavior compared with [Badger v4.9.6](https://github.com/dgraph-io/badger/tree/v4.9.6). When assessing a particular NornicDB build, check that build's `go.mod` for the HBDB version or historical replacement pin.
 
 ## Storage path
 
@@ -65,6 +65,23 @@ See [Badger options](options.go), the [encryption guide](docs/encryption-algorit
 
 ## Compatibility and rollout
 
-- Keep importing `github.com/dgraph-io/badger/v4`. The application pins the desired HBDB commit with a `replace` directive. GitHub redirects existing `orneryd/nornic-badger` and `orneryd/honey-badgerdb` URLs to `orneryd/hbdb`. Use `orneryd/hbdb` for new clones and replacement directives. [GitHub repository rename behavior](https://docs.github.com/en/repositories/creating-and-managing-repositories/renaming-a-repository)
+- GitHub redirects existing `orneryd/nornic-badger` and `orneryd/honey-badgerdb` URLs to `orneryd/hbdb`. Use `orneryd/hbdb` for new clones. [GitHub repository rename behavior](https://docs.github.com/en/repositories/creating-and-managing-repositories/renaming-a-repository)
 - Rebranding itself does not migrate data. When moving between engine revisions, keep a backup and exercise reopen, recovery and restore on a copy with your actual options. Stock Badger cannot read the fork's experimental SST codec or XChaCha data files. Disabling an option for future writes does not convert existing tables or logs. Use a compatible reader and a tested backup/restore into the target format before downgrading.
 - The existing [compaction review](https://github.com/orneryd/hbdb/pull/19) records a matched 24-table selection fixture moving from 56 to 2 allocations and from 1,304 to 216 B/op. Its disjoint-L0 fixture avoided 4,376,496 bytes of compaction output per operation. These are fixture results from that review, with SST output accounting rather than device write counters. Re-measure with your workload, codec, key distribution and durability settings.
+
+## Migrating to the HBDB module
+
+Starting with v1.0.0, use `github.com/orneryd/hbdb` for the library and its subpackages.
+The root package name remains `badger`.
+
+1. Rewrite imports of `github.com/dgraph-io/badger/v4` and its subpackages in your application.
+2. Remove the old Badger replacement directive if it was used solely to select HBDB.
+3. Run `go get github.com/orneryd/hbdb@v1.0.0` and `go mod tidy`, then rebuild your application.
+
+Update all packages that use HBDB together. Values from the two import paths
+have distinct Go types, and linking both engines into one binary can cause
+duplicate protobuf registrations. Existing applications can keep using their
+previous replacement pin.
+
+The import change requires no store migration. Reopen existing HBDB stores with
+the same paths and options, including the same key for encrypted stores.

@@ -13,11 +13,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/dgraph-io/badger/v4/experimental/columnar"
-	"github.com/dgraph-io/badger/v4/options"
-	"github.com/dgraph-io/badger/v4/table"
-	"github.com/dgraph-io/badger/v4/y"
 	"github.com/dgraph-io/ristretto/v2/z"
+	"github.com/orneryd/hbdb/experimental/columnar"
+	"github.com/orneryd/hbdb/options"
+	"github.com/orneryd/hbdb/table"
+	"github.com/orneryd/hbdb/y"
 )
 
 // Note: If you add a new option X make sure you also add a WithX method on Options.

@@ -8,8 +8,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/dgraph-io/badger/v4/experimental/columnar"
-	"github.com/dgraph-io/badger/v4/options"
+	"github.com/orneryd/hbdb/experimental/columnar"
+	"github.com/orneryd/hbdb/options"
 	"github.com/stretchr/testify/require"
 )
 

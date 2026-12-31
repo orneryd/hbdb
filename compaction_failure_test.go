@@ -12,8 +12,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/dgraph-io/badger/v4/options"
-	"github.com/dgraph-io/badger/v4/table"
+	"github.com/orneryd/hbdb/options"
+	"github.com/orneryd/hbdb/table"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

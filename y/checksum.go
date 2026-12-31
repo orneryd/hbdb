@@ -12,7 +12,7 @@ import (
 
 	"github.com/cespare/xxhash/v2"
 
-	"github.com/dgraph-io/badger/v4/pb"
+	"github.com/orneryd/hbdb/pb"
 )
 
 // ErrChecksumMismatch is returned at checksum mismatch.

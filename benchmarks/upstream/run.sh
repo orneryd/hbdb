@@ -36,7 +36,10 @@ build() {
     git -C "$tree" checkout -q --detach FETCH_HEAD
     git -C "$tree" rev-parse HEAD | tee "$results/$name.sha"
     mkdir -p "$tree/benchmarks/upstream"
-    cp "$suite/workloads_test.go" "$tree/benchmarks/upstream/"
+    local module
+    module=$(cd "$tree" && go list -m)
+    sed "s|\"github\.com/orneryd/hbdb|\"$module|g" "$suite/workloads_test.go" \
+        > "$tree/benchmarks/upstream/workloads_test.go"
     (cd "$tree" && go test -c -o "$results/$name.test" ./benchmarks/upstream)
 }
 

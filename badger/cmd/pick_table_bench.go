@@ -15,10 +15,10 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/dgraph-io/badger/v4"
-	"github.com/dgraph-io/badger/v4/options"
-	"github.com/dgraph-io/badger/v4/table"
-	"github.com/dgraph-io/badger/v4/y"
+	"github.com/orneryd/hbdb"
+	"github.com/orneryd/hbdb/options"
+	"github.com/orneryd/hbdb/table"
+	"github.com/orneryd/hbdb/y"
 )
 
 var pickBenchCmd = &cobra.Command{

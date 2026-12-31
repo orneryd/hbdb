@@ -3,7 +3,7 @@ package table
 import (
 	"fmt"
 
-	"github.com/dgraph-io/badger/v4/fb"
+	"github.com/orneryd/hbdb/fb"
 )
 
 // FirstByteSize is one key family's estimated share of an SST file.

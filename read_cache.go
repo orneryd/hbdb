@@ -4,10 +4,10 @@ import (
 	"errors"
 	"sync"
 
-	"github.com/dgraph-io/badger/v4/fb"
-	"github.com/dgraph-io/badger/v4/table"
-	"github.com/dgraph-io/badger/v4/y"
 	"github.com/dgraph-io/ristretto/v2"
+	"github.com/orneryd/hbdb/fb"
+	"github.com/orneryd/hbdb/table"
+	"github.com/orneryd/hbdb/y"
 )
 
 // ReadCache owns a shared cache for decoded SST blocks and encrypted table

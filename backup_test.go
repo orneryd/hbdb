@@ -18,7 +18,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/dgraph-io/badger/v4/pb"
+	"github.com/orneryd/hbdb/pb"
 )
 
 func TestBackupRestore1(t *testing.T) {

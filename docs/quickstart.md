@@ -2,22 +2,22 @@
 
 ## Prerequisites
 
-- [Go](https://go.dev/doc/install) - v1.23 or higher
+- [Go](https://go.dev/doc/install) - v1.24 or higher
 - Text editor - we recommend [VS Code](https://code.visualstudio.com/)
 - Terminal - access Badger through a command-line interface (CLI)
 
 ## Installing
 
-To start using Badger, run the following command to retrieve the library.
+To start using HBDB, run the following command to retrieve the library.
 
 ```sh
-go get github.com/dgraph-io/badger/v4
+go get github.com/orneryd/hbdb@v1.0.0
 ```
 
 Then, install the Badger command line utility into your `$GOBIN` path.
 
 ```sh
-go install github.com/dgraph-io/badger/v4/badger@latest
+go install github.com/orneryd/hbdb/badger@v1.0.0
 ```
 
 ## Opening a database
@@ -40,7 +40,7 @@ package main
 import (
   "log"
 
-  badger "github.com/dgraph-io/badger/v4"
+  badger "github.com/orneryd/hbdb"
 )
 
 func main() {

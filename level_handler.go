@@ -10,8 +10,8 @@ import (
 	"sort"
 	"sync"
 
-	"github.com/dgraph-io/badger/v4/table"
-	"github.com/dgraph-io/badger/v4/y"
+	"github.com/orneryd/hbdb/table"
+	"github.com/orneryd/hbdb/y"
 )
 
 type levelHandler struct {

@@ -13,9 +13,9 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	"github.com/dgraph-io/badger/v4/pb"
-	"github.com/dgraph-io/badger/v4/y"
 	"github.com/dgraph-io/ristretto/v2/z"
+	"github.com/orneryd/hbdb/pb"
+	"github.com/orneryd/hbdb/y"
 )
 
 // WriteBatch holds the necessary info to perform batched writes.

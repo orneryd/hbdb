@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/dgraph-io/badger/v4/pb"
+	"github.com/orneryd/hbdb/pb"
 	"github.com/stretchr/testify/require"
 )
 

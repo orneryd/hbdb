@@ -3,7 +3,7 @@ package badger
 import (
 	"fmt"
 
-	"github.com/dgraph-io/badger/v4/table"
+	"github.com/orneryd/hbdb/table"
 )
 
 // ApproximateSizeByFirstByte returns stored SST bytes and unflushed memtable

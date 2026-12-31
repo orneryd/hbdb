@@ -1,0 +1,128 @@
+diff --git a/pkg/replication/retired_container_memory_test.go b/pkg/replication/retired_container_memory_test.go
+index 372c1273e..4ca804a6e 100644
+--- a/pkg/replication/retired_container_memory_test.go
++++ b/pkg/replication/retired_container_memory_test.go
+@@ -5,0 +6 @@ import (
++	"time"
+@@ -7,0 +9 @@ import (
++	hbdbreplication "github.com/orneryd/hbdb/replication"
+@@ -30,0 +33,3 @@ func TestRetiredReplicationBatchCollectible(t *testing.T) {
++	queue := make(chan *walWriteRequest, 1)
++	writer, err := hbdbreplication.NewJournalWriter(queue, 1, time.Hour)
++	require.NoError(t, err)
+@@ -33 +38,2 @@ func TestRetiredReplicationBatchCollectible(t *testing.T) {
+-		owner.walBatch = []*walWriteRequest{request}
++		queue <- request
++		close(queue)
+@@ -35 +41 @@ func TestRetiredReplicationBatchCollectible(t *testing.T) {
+-		owner.flushWALBatch(false)
++		writer.Run(nil, owner.flushWALBatch)
+@@ -40,0 +47 @@ func TestRetiredReplicationBatchCollectible(t *testing.T) {
++	runtime.KeepAlive(writer)
+diff --git a/pkg/replication/storage_adapter.go b/pkg/replication/storage_adapter.go
+index 5f2f812ba..648bb8dfc 100644
+--- a/pkg/replication/storage_adapter.go
++++ b/pkg/replication/storage_adapter.go
+@@ -14,0 +15 @@ import (
++	hbdbreplication "github.com/orneryd/hbdb/replication"
+@@ -53,3 +54,2 @@ type StorageAdapter struct {
+-	walQueue   chan *walWriteRequest
+-	walBatch   []*walWriteRequest
+-	walBatchMu sync.Mutex
++	walQueue      chan *walWriteRequest
++	journalWriter *hbdbreplication.JournalWriter[*walWriteRequest]
+@@ -126,0 +127,7 @@ func NewStorageAdapterWithWALKey(engine storage.Engine, walDir string, key []byt
++	// Preserve the existing bounded queue and flush policy.
++	queue := make(chan *walWriteRequest, 1000)
++	writer, err := hbdbreplication.NewJournalWriter(queue, 100, 10*time.Millisecond)
++	if err != nil {
++		return nil, err
++	}
++
+@@ -140,6 +147,6 @@ func NewStorageAdapterWithWALKey(engine storage.Engine, walDir string, key []byt
+-		engine:   engine,
+-		wal:      wal,
+-		walDir:   walDir,
+-		walKey:   append([]byte(nil), key...),
+-		walQueue: make(chan *walWriteRequest, 1000), // Buffered channel for async WAL writes
+-		walBatch: make([]*walWriteRequest, 0, 100),  // Pre-allocated batch buffer
++		engine:        engine,
++		wal:           wal,
++		walDir:        walDir,
++		walKey:        append([]byte(nil), key...),
++		walQueue:      queue,
++		journalWriter: writer,
+@@ -395,26 +402 @@ func (a *StorageAdapter) walWriterLoop() {
+-	ticker := time.NewTicker(10 * time.Millisecond) // Batch interval
+-	defer ticker.Stop()
+-
+-	for {
+-		select {
+-		case <-a.work.Context().Done():
+-			// Ingress is sealed and all admitted calls have returned. Drain the
+-			// finite accepted queue through the same physical append owner.
+-			a.flushWALBatch(true)
+-			return
+-		case req := <-a.walQueue:
+-			// Add to batch
+-			a.walBatchMu.Lock()
+-			a.walBatch = append(a.walBatch, req)
+-			batchSize := len(a.walBatch)
+-			a.walBatchMu.Unlock()
+-
+-			// Flush if batch is large enough (100 items)
+-			if batchSize >= 100 {
+-				a.flushWALBatch(false)
+-			}
+-		case <-ticker.C:
+-			// Periodic flush
+-			a.flushWALBatch(false)
+-		}
+-	}
++	a.journalWriter.Run(a.work.Context().Done(), a.flushWALBatch)
+@@ -423,25 +405,2 @@ func (a *StorageAdapter) walWriterLoop() {
+-// flushWALBatch writes all pending WAL entries.
+-// Uses individual appends but processes them in a batch to reduce lock contention.
+-func (a *StorageAdapter) flushWALBatch(drain bool) {
+-	a.walBatchMu.Lock()
+-	if drain {
+-	drainQueue:
+-		for {
+-			select {
+-			case req := <-a.walQueue:
+-				a.walBatch = append(a.walBatch, req)
+-			default:
+-				break drainQueue
+-			}
+-		}
+-	}
+-	if len(a.walBatch) == 0 {
+-		a.walBatchMu.Unlock()
+-		return
+-	}
+-	batch := a.walBatch
+-	// The batch belongs to this worker through replay and barrier delivery.
+-	defer clear(batch)
+-	a.walBatch = a.walBatch[:0] // Clear batch
+-	a.walBatchMu.Unlock()
+-
++// flushWALBatch appends one nonempty FIFO batch and completes its requests.
++func (a *StorageAdapter) flushWALBatch(batch []*walWriteRequest) {
+diff --git a/pkg/replication/storage_adapter_close_backlog_test.go b/pkg/replication/storage_adapter_close_backlog_test.go
+index f6b4168ee..1814741d8 100644
+--- a/pkg/replication/storage_adapter_close_backlog_test.go
++++ b/pkg/replication/storage_adapter_close_backlog_test.go
+@@ -32,3 +32 @@ func TestStorageAdapterClosePersistsAlreadyAcceptedQueue(t *testing.T) {
+-		a.walBatchMu.Lock()
+-		defer a.walBatchMu.Unlock()
+-		return len(a.walBatch) == 0 && len(a.walQueue) > 0
++		return a.journalWriter.Pending() == 0 && len(a.walQueue) > 0
+diff --git a/pkg/replication/storage_adapter_leader_order_test.go b/pkg/replication/storage_adapter_leader_order_test.go
+index 99f544b62..3277668ec 100644
+--- a/pkg/replication/storage_adapter_leader_order_test.go
++++ b/pkg/replication/storage_adapter_leader_order_test.go
+@@ -29,3 +29 @@ func TestStorageAdapterLeaderBackpressureReplaysExactNativeState(t *testing.T) {
+-		a.walBatchMu.Lock()
+-		defer a.walBatchMu.Unlock()
+-		return len(a.walQueue) == 0 && len(a.walBatch) == 0
++		return len(a.walQueue) == 0 && a.journalWriter.Pending() == 0

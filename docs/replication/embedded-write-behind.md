@@ -71,3 +71,51 @@ kills it. The reopened engine must recover all three writes, show the last
 acknowledged version, count the node once, and skip the same records on a
 second replay. The fixture uses the normal buffered acknowledgement with no
 extra WAL sync. It tests process death on the existing disk format.
+
+### Benchmark commands
+
+Use the same builds, a quiet host, the same CPU affinity within each pair, and
+local disk for both fixtures. Alternate which build runs first. Use the read
+and write selectors in separate invocations so the nested write selector
+does not filter out the leaf read benchmarks.
+
+```sh
+export GOMAXPROCS=4
+./storage.test -test.run='^$' -test.bench='^BenchmarkHBDBWriteBehindReadWrite$' \
+  -test.benchtime=12000x -test.benchmem
+./storage.test -test.run='^$' \
+  -test.bench='^BenchmarkNOR136WriteBehindCost$/^nodes=1$/^(buffered-ack|buffered-ack-drain)$' \
+  -test.benchtime=12000x -test.benchmem
+```
+
+The pending-read fixture reads the same acknowledged overlay entry. The
+mixed fixture performs seven reads per update and flushes every 64 updates.
+The write fixture distinguishes acknowledgement from acknowledgement plus
+an explicit drain. The fixtures use the same WAL settings on both sides.
+
+### Recorded results
+
+All four baseline and candidate reader/writer combinations passed five
+Linux attempts each. The storage test also passed locally alongside the
+existing flush-admission, cancellation, retry, and notification regressions.
+[Process-kill samples](write-behind-crash-recovery.txt).
+
+The matched benchmark ran on Radeon with Go 1.27.4, Linux amd64, a Ryzen 5
+3600, and an ext4 volume on a Samsung SSD 860. Each workload has ten paired
+samples of 12,000 operations per build. Each pair used the same two physical
+cores and SMT siblings, and the order alternated. Before every pair, the
+selected CPUs and SSD had at least 85% measured idle time over five seconds.
+The busiest accepted CPU and SSD were 14.31% and 14.48% busy. The initial
+90%-idle preflight found no eligible window.
+
+| Workload | Previous median | Candidate median | Previous range | Candidate range | Allocations/op, both |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Read a pending node | 1.17 µs | 1.01 µs | 0.64–1.50 µs | 0.63–1.18 µs | 5 |
+| Seven reads per write | 16.59 µs | 15.67 µs | 13.40–36.76 µs | 12.35–22.93 µs | 26 |
+| Buffered write acknowledgement | 111.81 µs | 108.20 µs | 102.04–129.15 µs | 100.64–114.44 µs | 141 |
+| Buffered write acknowledgement and drain | 165.56 µs | 164.35 µs | 157.64–181.71 µs | 156.60–175.60 µs | 317 |
+
+All timing ranges overlapped. No regression was observed in these fixtures.
+The CPU profiles were collected after timing. See the
+[raw samples](write-behind-benchmarks.tsv) and
+[ambient load measurements](write-behind-host-load.jsonl).

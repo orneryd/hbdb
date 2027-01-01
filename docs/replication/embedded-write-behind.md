@@ -155,3 +155,71 @@ present in the unmodified baseline. Multi-region startup registers its
 wrapper as the handler owner, while vote handlers live on the embedded local
 Raft replicator. The standalone and Raft checks passed. The merge gate
 remains blocked by HA and multi-region.
+
+## Follow-up on PR #30
+
+The [NornicDB consumer at `14863acf7`](https://github.com/orneryd/NornicDB/commit/14863acf7344ff4bbdf23c92f0e94816e4a76bca)
+routes vote, append and forwarding RPCs to local Raft. It streams applied
+local graph transactions to each destination's Raft leader and advances
+that destination only after acknowledgement. Imported entries carry a
+Raft log marker to keep them out of the outbound stream. A follower returns
+an empty acknowledgement so the sender can try the next coordinator.
+
+```mermaid
+flowchart TB
+    Local["Local Raft quorum applies graph transaction"]
+    Send["Regional sender streams the applied window"]
+    Check["Destination coordinator checks local leadership"]
+    Owner["Destination Raft leader commits and applies"]
+    Ack["Sender advances that destination cursor"]
+    Local --> Send --> Check --> Owner --> Ack
+    Check -->|"Follower replies with zero"| Send
+```
+
+| Mode | Final write-behind-enabled Linux evidence |
+| --- | --- |
+| Standalone | All 172 crash-window acknowledgements survived a restart on the original disk. |
+| Raft | All 92 acknowledgements survived. The old leader rejoined and saw the five later writes. |
+| Multi-region with one remote voter | Three of three source leader kills preserved all 306 acknowledged writes. The former leaders and the remote region caught up each time. |
+| Multi-region with a three-voter destination | Three of three source leader kills preserved all 300 acknowledged writes. Each run started with a follower as the first destination coordinator. The old leader and all destination voters caught up. |
+| HA async | Six of 155 acknowledged writes were absent from the standby immediately after the kill. The promotion guard refused the transition. |
+| HA quorum | The standby had all eight acknowledged writes. The promotion guard refused the transition because it could not verify the primary's complete data and schema. |
+
+The regional runs cover committed graph transactions and loss of one source
+leader. Cross-region transfer rejects command types without an established
+idempotent application path. A total regional outage, mixed-version regional
+peers, and destination-region promotion were outside these fixtures.
+
+HA async acknowledges before the standby applies the write. Preserving that
+policy permits a lagging tail at failover. Automatic HA promotion also needs
+a verified data-and-schema cut and independent proof that the old primary
+has lost write authority. Two-node quorum additionally needs a second live
+durable copy before it can acknowledge new writes after one server is lost.
+The documented HA guard stays in effect. The draft remains blocked by the HA
+acceptance criterion.
+
+The [raw server evidence](ac30-server-failover.jsonl) records acknowledgement
+IDs, coordinator choice and the five writes observed after rejoin. The full
+NornicDB replication package and focused race tests passed. The real-server
+binary was built on Linux amd64 with Go 1.27.4 and
+`go build -p 3 -tags noui,nolocalllm ./cmd/nornicdb`.
+
+### Queued journal comparison
+
+Eight alternating pairs on Linux compared the batching-only draft at
+`a254805fab9e951fb50bf0c731d03f71a0630d4e` with the journal and physical WAL
+handoff at `6324e160ce5d7486aaddea59554c3610c1652de8`. Both used NornicDB
+`04a8e161b6025023bb4eabc26b27b90932eaa7c3`, their matching integration
+patches, Go 1.27.4 and `GOMAXPROCS=4`. The pair used an AMD Ryzen 5 3600,
+ext4 and a Samsung SSD 860. The selected cores and disk were at least 90%
+idle over the five-second preflight. The post-run disk sample was 18.04%
+busy.
+
+| Queued create | Median | Observed range | Allocations/op |
+| --- | ---: | ---: | ---: |
+| Batching-only | 49.13 µs | 47.87–51.52 µs | 207 |
+| Journal and physical WAL handoff | 49.15 µs | 46.98–58.18 µs | 207 |
+
+This fixture showed no observed regression. Each timed sample ran 30,000
+operations. [Raw timings](ac30-queued-writes.tsv) ·
+[Host preflight and post-run samples](ac30-queued-host-load.jsonl).

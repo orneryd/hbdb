@@ -220,30 +220,55 @@ def crash_under_writes(node, sequence):
 
 
 def execute(binary, case, mode):
-    count = {"standalone": 1, "ha_async": 2, "ha_quorum": 2, "raft": 3, "multi_region": 4}[mode]
+    count = {"standalone": 1, "ha_async": 2, "ha_quorum": 2,
+             "raft": 3, "multi_region": 4, "multi_region_remote_raft": 6}[mode]
+    wire_mode = "multi_region" if mode.startswith("multi_region") else mode
     nodes = node_set(binary, case, count)
     if mode.startswith("ha_"):
         sync_mode = mode.removeprefix("ha_")
         settings = [ha_settings(nodes[1], "primary", sync_mode),
                     ha_settings(nodes[0], "standby", sync_mode)]
-    elif mode in ("raft", "multi_region"):
+    elif wire_mode in ("raft", "multi_region"):
         voters = nodes[:3]
-        settings = [raft_settings(mode, voters, n, bootstrap=(n == nodes[0]),
-                                  extras={"NORNICDB_CLUSTER_REGION_ID": "local"} if mode == "multi_region" else None)
+        settings = [raft_settings(wire_mode, voters, n, bootstrap=(n == nodes[0]),
+                                  extras={"NORNICDB_CLUSTER_REGION_ID": "local"} if wire_mode == "multi_region" else None)
                     for n in voters]
-        if mode == "multi_region":
-            remote = nodes[3]
+        if wire_mode == "multi_region":
+            remote = nodes[3:]
             for config in settings:
-                config["NORNICDB_CLUSTER_REMOTE_REGIONS"] = f"remote:{remote.address}"
-            settings.append(raft_settings(mode, [remote], remote,
-                                          extras={"NORNICDB_CLUSTER_REGION_ID": "remote"}))
+                config["NORNICDB_CLUSTER_REMOTE_REGIONS"] = ",".join(
+                    f"remote:{peer.address}" for peer in remote
+                )
+            for peer in remote:
+                config = raft_settings(wire_mode, remote, peer, bootstrap=(peer == remote[0]),
+                                       extras={"NORNICDB_CLUSTER_REGION_ID": "remote"})
+                if len(remote) > 1:
+                    config["NORNICDB_CLUSTER_REMOTE_REGIONS"] = ",".join(
+                        f"local:{voter.address}" for voter in voters
+                    )
+                settings.append(config)
     else:
         settings = [{"NORNICDB_CLUSTER_MODE": "standalone"}]
 
     result = {"mode": mode, "case": str(case), "checks": []}
     try:
-        for node, config in zip(nodes, settings):
-            node.start(config)
+        if mode == "multi_region_remote_raft":
+            # Exercise coordinator rotation by putting the known destination
+            # leader last. All local voters use that same ordered address list.
+            for node, config in zip(nodes[3:], settings[3:]):
+                node.start(config)
+            remote_leader = wait_for("destination region election", lambda: max(nodes[3:], key=Node.leader_term)
+                                     if max(n.leader_term() for n in nodes[3:]) else None)
+            order = [n for n in nodes[3:] if n != remote_leader] + [remote_leader]
+            result["chosen_destination_leader"] = remote_leader.id
+            result["first_destination_coordinator"] = order[0].id
+            for config in settings[:3]:
+                config["NORNICDB_CLUSTER_REMOTE_REGIONS"] = ",".join(f"remote:{n.address}" for n in order)
+            for node, config in zip(nodes[:3], settings[:3]):
+                node.start(config)
+        else:
+            for node, config in zip(nodes, settings):
+                node.start(config)
         for node in nodes:
             wait_for(f"{node.id} HTTP startup", lambda: node.query("RETURN 1"))
             if not node.write_behind_enabled():
@@ -252,7 +277,7 @@ def execute(binary, case, mode):
 
 
         source = nodes[0]
-        if mode in ("raft", "multi_region"):
+        if wire_mode in ("raft", "multi_region"):
             source = wait_for("elected leader", lambda: max(nodes[:3], key=Node.leader_term)
                               if max(n.leader_term() for n in nodes[:3]) else None)
         expected = set(range(12))

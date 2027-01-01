@@ -2,6 +2,7 @@
 """Drive loopback-only NornicDB server processes through crash/rejoin tests."""
 
 import argparse
+from collections import Counter
 import concurrent.futures
 import json
 import os
@@ -68,6 +69,8 @@ class Node:
             "NORNICDB_CLUSTER_ADVERTISE_ADDR": self.address,
             "NORNICDB_CLUSTER_REPLICATION_SECRET": "local-failover-fixture-only-secret-32",
             "HOME": str(self.directory),
+            "NORNICDB_ASYNC_WRITES_ENABLED": "true",
+            "NORNICDB_STRICT_DURABILITY": "false",
             "NORNICDB_HEIMDALL_ENABLED": "false",
             "NORNICDB_TELEMETRY_ENABLED": "false",
             "NORNICDB_TELEMETRY_LISTEN": "127.0.0.1:0",
@@ -125,8 +128,12 @@ class Node:
         data = self.query("MATCH (p:FailoverProbe) RETURN p.seq")
         values = [row[0] for row in data]
         if len(values) != len(set(values)):
-            raise ProbeError(f"{self.id} has duplicate probe records")
+            duplicates = {value: count for value, count in Counter(values).items() if count > 1}
+            raise ProbeError(f"{self.id} has duplicate probe records: {duplicates}")
         return set(values)
+
+    def write_behind_enabled(self):
+        return "Write-behind buffer: ON" in self.log.read_text()
 
     def leader_term(self):
         matches = []
@@ -182,14 +189,13 @@ def check_data(node, expected, phase):
 def crash_under_writes(node, sequence):
     """Abort while a writer thread is using the normal client endpoint."""
     accepted = set()
-    entered = threading.Event()
+    first_ack = threading.Event()
     stop = threading.Event()
 
     def write_loop():
         for index in range(sequence, sequence + 1000):
             if stop.is_set():
                 return
-            entered.set()
             try:
                 node.write(index)
             except ProbeError:
@@ -197,11 +203,13 @@ def crash_under_writes(node, sequence):
                     return
                 continue
             accepted.add(index)
+            first_ack.set()
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
         job = pool.submit(write_loop)
-        if not entered.wait(timeout=3):
-            raise ProbeError("write load never started")
+        if not first_ack.wait(timeout=6):
+            stop.set()
+            raise ProbeError("no valid client acknowledgement under write load")
         try:
             time.sleep(0.15)
             node.crash()
@@ -238,34 +246,43 @@ def execute(binary, case, mode):
             node.start(config)
         for node in nodes:
             wait_for(f"{node.id} HTTP startup", lambda: node.query("RETURN 1"))
+            if not node.write_behind_enabled():
+                raise ProbeError(f"{node.id} did not start with write-behind enabled")
+        result["checks"].append("write-behind enabled on every server")
+
 
         source = nodes[0]
         if mode in ("raft", "multi_region"):
             source = wait_for("elected leader", lambda: max(nodes[:3], key=Node.leader_term)
                               if max(n.leader_term() for n in nodes[:3]) else None)
-        wait_for("initial write", lambda: source.write(0) or True)
         expected = set(range(12))
-        for sequence in range(1, 12):
-            wait_for(f"write {sequence}", lambda: source.write(sequence) or True, seconds=6)
+        for sequence in range(12):
+            # CREATE can commit before an HTTP transport error is observed.
+            # Send each ID once so duplicates implicate the server path.
+            source.write(sequence)
         for node in nodes:
             wait_for("initial peer replay", lambda: check_data(node, expected, "initial replay"))
         result["checks"].append("initial convergence")
         accepted = crash_under_writes(source, 100)
         result["checks"].append(f"SIGKILL {source.id}; {len(accepted)} client acknowledgments under load")
-        if mode != "ha_async":
-            expected |= accepted
+        result["acknowledged_during_load"] = sorted(accepted)
+        expected |= accepted
 
         if mode == "standalone":
             source.start(settings[0])
             wait_for("standalone restart", lambda: check_data(source, expected, "restart"))
+            if not source.write_behind_enabled():
+                raise ProbeError("write-behind disabled after restart")
             result["checks"].append("acknowledged writes after restart")
             return result
 
         survivors = [node for node in nodes[:3] if node != source]
         if mode.startswith("ha_"):
             standby = survivors[0]
-            wait_for("standby acknowledged prefix", lambda: check_data(standby, expected, "after primary loss"))
-            result["checks"].append("required prefix readable on standby after primary loss")
+            visible = standby.records()
+            result["standby_missing_before_promotion"] = sorted(expected - visible)
+            if expected <= visible:
+                result["checks"].append("all acknowledged writes readable on standby after primary loss")
 
             def promotion():
                 log = standby.log.read_text().lower()
@@ -280,12 +297,12 @@ def execute(binary, case, mode):
         missing_before_write = expected - promoted.records()
         if missing_before_write:
             result["checks"].append(f"{len(missing_before_write)} acknowledgments not yet visible before a new-term write")
-        wait_for("first new-leader write", lambda: promoted.write(2000) or True)
+        promoted.write(2000)
         expected.add(2000)
         wait_for("acknowledgment retention", lambda: check_data(promoted, expected, "failover"))
         result["checks"].append("acknowledged writes on new leader")
         for sequence in range(2001, 2005):
-            wait_for("post-failover writes", lambda: promoted.write(sequence) or True)
+            promoted.write(sequence)
             expected.add(sequence)
 
         config = dict(settings[nodes.index(source)])
@@ -294,8 +311,11 @@ def execute(binary, case, mode):
         else:
             config["NORNICDB_CLUSTER_RAFT_BOOTSTRAP"] = "false"
         source.start(config)
+        wait_for("rejoined server write-behind startup", source.write_behind_enabled)
         for node in nodes:
             wait_for("rejoin/catch-up", lambda: check_data(node, expected, "rejoined"))
+        result["rejoined"] = source.id
+        result["post_failover_markers"] = sorted(expected & set(range(2000, 2005)))
         result["checks"].append("rejoin and catch-up")
     except ProbeError as error:
         result["error"] = str(error)

@@ -119,3 +119,39 @@ All timing ranges overlapped. No regression was observed in these fixtures.
 The CPU profiles were collected after timing. See the
 [raw samples](write-behind-benchmarks.tsv) and
 [ambient load measurements](write-behind-host-load.jsonl).
+
+## Real NornicDB server failover
+
+The [NornicDB integration candidate](https://github.com/orneryd/NornicDB/commit/431287b743f98adea5081f9e4b13d1bb993f7b43)
+ports the handoff to the active `release/v1.5.7` code and pins HBDB
+`3947c85b9129cec2cb349ae5722d877d365e1d93`. The comparison baseline is
+NornicDB `d9d23b62ad7d7c820bfa9d6f31dbd47d01363283` with HBDB v1.0.0.
+
+The [server probe](check-server-failover.py) launches Linux processes on
+loopback using their normal HTTP transaction endpoint. It enables
+`NORNICDB_ASYNC_WRITES_ENABLED`, checks the write-behind startup line on each
+server, and sends each write identifier once. It kills the primary or leader
+after a client acknowledgement while clients are still writing. The rejoin
+check reads the original data directory after restart and verifies the
+pre-crash acknowledgements and five writes from the replacement leader.
+
+| NornicDB mode | Baseline | Integration candidate |
+| --- | --- | --- |
+| Standalone | Recovered 188 acknowledgements after restart | Recovered 175 acknowledgements after restart |
+| HA async | Four of 75 acknowledgements were absent from the standby immediately after the crash. Promotion refused. | Six of 137 acknowledgements were absent from the standby immediately after the crash. Promotion refused. |
+| HA quorum | All eight acknowledgements were on the standby. Promotion refused. | All six acknowledgements were on the standby. Promotion refused. |
+| Raft | Three of three single-attempt runs kept all acknowledgements and verified rejoin and catch-up | Three of three single-attempt runs kept all acknowledgements and verified rejoin and catch-up |
+| Multi-region | Local Raft vote RPC had no registered handler. No leader elected. | Same election failure |
+
+The first probe used retryable seed writes and reported duplicate probe IDs
+on one candidate Raft follower before failover. The duplicate did not recur
+in the three candidate runs with single-attempt writes. Its cause remains
+unconfirmed. The [raw results](write-behind-server-failover.jsonl) retain the
+initial probe and all six single-attempt Raft outcomes.
+
+HA's storage adapter has no verified data-and-schema cut for promotion.
+Async HA acknowledges before the replica catches up. Both conditions are
+present in the unmodified baseline. Multi-region startup registers its
+wrapper as the handler owner, while vote handlers live on the embedded local
+Raft replicator. The standalone and Raft checks passed. The merge gate
+remains blocked by HA and multi-region.

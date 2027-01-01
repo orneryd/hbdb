@@ -227,7 +227,15 @@ operations. [Raw timings](ac30-queued-writes.tsv) ·
 ### HA acknowledgement policy
 
 The NornicDB consumer at [`2738736cc`](https://github.com/orneryd/NornicDB/commit/2738736cc695eae0c2fb3d5609c272e06db8f1fd)
-uses the existing `NORNICDB_CLUSTER_HA_SYNC_MODE` setting.
+uses the existing `NORNICDB_CLUSTER_HA_SYNC_MODE` server setting. The
+NornicDB server resolves the environment into typed replication configuration
+at startup. A Go embedder supplies the same policy as
+`replication.Config.HAStandby.SyncMode` to [`nornicdb.OpenWithReplication`](https://github.com/orneryd/NornicDB/blob/dd93b8b55bfbde1622e6f831f6daa5d50e6f516b/docs/user-guides/clustering.md#go-initialization).
+
+HBDB is configured through its storage and journal constructors. NornicDB
+applies the HA policy and calls the HBDB storage API to sync the standby.
+An embedded HBDB Paxos group has its own typed configuration via
+[`paxos.Open`](paxos.md).
 
 | Mode | When the primary acknowledges | With the standby offline |
 | --- | --- | --- |

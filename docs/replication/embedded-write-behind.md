@@ -223,3 +223,30 @@ busy.
 This fixture showed no observed regression. Each timed sample ran 30,000
 operations. [Raw timings](ac30-queued-writes.tsv) ·
 [Host preflight and post-run samples](ac30-queued-host-load.jsonl).
+
+### HA acknowledgement policy
+
+The NornicDB consumer at [`2738736cc`](https://github.com/orneryd/NornicDB/commit/2738736cc695eae0c2fb3d5609c272e06db8f1fd)
+uses the existing `NORNICDB_CLUSTER_HA_SYNC_MODE` setting.
+
+| Mode | When the primary acknowledges | With the standby offline |
+| --- | --- | --- |
+| `async` (default) | After local acceptance, without waiting for standby replay | Writes can succeed. A lagging standby can miss recent acknowledgements if the primary is lost. |
+| `quorum` | After the primary publishes its record and the standby confirms it has synced the replication journal and native graph storage | The request can return an acknowledgement error after local commit. Resolve the transaction outcome before retrying a write that is unsafe to repeat. |
+
+Upgrade both peers before enabling durable quorum. An applied-only reply
+from an older peer does not satisfy the durable barrier.
+
+Three Linux amd64 runs used Go 1.27.4 and real NornicDB server processes with
+persistent storage, write-behind enabled, and graph strict durability disabled.
+In each async run, the primary acknowledged 12 writes while the standby was
+offline. The original primary recovered all 12 after SIGKILL and restart.
+In each quorum run, the standby recovered all 12 acknowledged writes after
+both processes were killed and the standby restarted alone. The quorum
+primary also returned a transaction acknowledgement error when asked to write
+with the standby offline. The standby's local acknowledgement setting was
+`async` in both fixtures. The primary's request controlled the standby sync.
+
+See the [raw results](ac30-ha-ack-results.jsonl). These fixtures cover process
+loss. HA promotion and old-primary rejoin remain gated on a verified
+data-and-schema cut and proof that the old primary lost write authority.

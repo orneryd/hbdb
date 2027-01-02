@@ -296,7 +296,8 @@ func (r *Replica) handle(request Request) (Response, error) {
 		if err := validateCommand(*request.Command); err != nil {
 			return Response{}, err
 		}
-		return Response{OK: true}, r.learn(request.Slot, *request.Command)
+		_, err := r.learn(request.Slot, *request.Command)
+		return Response{OK: true}, err
 	case Prepare, Accept:
 		if request.Ballot.Round == 0 || request.Ballot.Node != request.From {
 			return Response{}, fmt.Errorf("paxos: invalid ballot")
@@ -351,7 +352,8 @@ func (r *Replica) vote(request Request) (Response, error) {
 	return response, err
 }
 
-func (r *Replica) learn(slot uint64, command Command) error {
+// learn reports whether it installed this command's first receipt.
+func (r *Replica) learn(slot uint64, command Command) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	var updated bool
@@ -412,7 +414,7 @@ func (r *Replica) learn(slot uint64, command Command) error {
 			}
 		}
 	}
-	return err
+	return err == nil && updated, err
 }
 
 func (r *Replica) exchange(ctx context.Context, peer string, request Request) (Response, error) {
@@ -432,11 +434,17 @@ func (r *Replica) collect(ctx context.Context, request Request, target int) []Re
 	ctx, cancel := context.WithTimeout(ctx, r.config.RPCTimeout)
 	defer cancel()
 	results := make(chan Response, len(r.config.Members))
-	local, err := r.exchange(ctx, r.config.Node, request)
-	if err != nil {
-		local = Response{}
+	// A Learn notification follows successful local application in Submit.
+	// Only the remote voters need that RPC.
+	if request.Action == Learn {
+		results <- Response{OK: true}
+	} else {
+		local, err := r.exchange(ctx, r.config.Node, request)
+		if err != nil {
+			local = Response{}
+		}
+		results <- local
 	}
-	results <- local
 	for _, peer := range r.config.Members {
 		if peer == r.config.Node {
 			continue
@@ -564,11 +572,17 @@ func (r *Replica) Submit(ctx context.Context, command Command) (uint64, error) {
 		if err != nil {
 			return 0, err
 		}
-		if err := r.learn(slot, chosen); err != nil {
+		firstReceipt, err := r.learn(slot, chosen)
+		if err != nil {
 			return 0, errors.Join(ErrUnknownOutcome, err)
 		}
-		// Notify all reachable learners; the durable quorum already chose it.
+		// Notify all reachable learners after the quorum has chosen the value.
 		r.collect(ctx, Request{Action: Learn, Slot: slot, Command: &chosen}, len(r.config.Members))
+		if ctx.Err() == nil && firstReceipt && sameCommand(chosen, command) {
+			// learn just committed the first receipt in this slot. The
+			// next iteration would only re-read the same command.
+			return slot, nil
+		}
 	}
 	return 0, errors.Join(ErrUnknownOutcome, ctx.Err())
 }
@@ -585,7 +599,7 @@ func (r *Replica) CatchUp(ctx context.Context) (uint64, error) {
 		slot := position + 1
 		responses := r.collect(ctx, Request{Action: Fetch, Slot: slot}, len(r.config.Members))
 		if len(responses) == 1 && responses[0].Chosen != nil {
-			if err := r.learn(slot, *responses[0].Chosen); err != nil {
+			if _, err := r.learn(slot, *responses[0].Chosen); err != nil {
 				return position, err
 			}
 			continue

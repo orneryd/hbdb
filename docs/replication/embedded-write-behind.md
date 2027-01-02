@@ -258,3 +258,13 @@ with the standby offline. The standby's local acknowledgement setting was
 See the [raw results](ac30-ha-ack-results.jsonl). These fixtures cover process
 loss. HA promotion and old-primary rejoin remain gated on a verified
 data-and-schema cut and proof that the old primary lost write authority.
+
+### NornicDB operator UI
+
+The [NornicDB control-plane guide](https://github.com/orneryd/NornicDB/blob/1ebdb7b59df3cbb13835a4cfd170d3bd76dd16c6/docs/operations/distribution-control-plane.md)
+covers the Replication and Sharding dashboards and maps their components to
+operator intent and Nielsen Norman usability heuristics. In two-node HA, an
+authenticated operator can record independently verified power-off in the
+server's audit log. Promotion still requires the verified graph and schema cut.
+Raft reports its configured local majority and election state. Sharding shows
+NornicDB composite database routes and constituent telemetry.

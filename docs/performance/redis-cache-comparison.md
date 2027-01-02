@@ -79,6 +79,48 @@ property-aware scan measured here belongs to NornicDB's graph storage layer.
 [GETRANGE](https://redis.io/docs/latest/commands/getrange/) ·
 [JSON.GET](https://redis.io/docs/latest/commands/json.get/)
 
+## Follow-up CPU and allocation profiles
+
+In the tuned Linux single-key write profile, Linux system calls accounted for
+32% of sampled CPU. TLS writes accounted for 25% of cumulative sampled CPU,
+including time in those system calls. The profiles include the HBDB voters and
+the client in one Go process. Peer message framing, serialization and write
+batching are the places to investigate next. The two Redis write timings
+above include different acknowledgement semantics and use plain RESP.
+
+A follow-up profile on an Apple M2 Max, with Go 1.27.4 and GOMAXPROCS=4, found
+that HBDB's embedded read copied the value into a temporary buffer and then
+copied it to the caller-owned result. An experiment copied non-prefetched,
+inline values directly into the caller's buffer. The value-log path and its
+validation stayed on the existing implementation during the experiment.
+
+| Embedded 256-byte Get | Original | Inline-copy experiment |
+| --- | ---: | ---: |
+| Median across six alternating pairs, 400,000 reads per binary | 1,090 ns | 991 ns |
+| Allocated per read | 1,153 B | 873 B |
+| Allocations per read | 12 | 10 |
+
+Five pairs improved and one regressed. The ranges overlapped. The allocation
+reduction appeared in all six pairs. The experiment remains outside the PR's
+product code.
+
+On the same Mac, one warm, disk-backed property projection run took 0.162 ms
+and allocated 99 KB per scan of 64 records. The full-record run took 0.985 ms
+and allocated 16.8 MB. In the full-record process profile, the MessagePack
+string decoder accounted for 94% of allocated bytes. Projection avoided that
+payload decode. The projected allocation profile still identified work in
+assembling the small projected node frame and decoding its selected fields.
+These runs used the existing projection settings and are separate from the
+Linux Redis timing comparison.
+
+To capture these profiles, use the existing benchmark fixtures below. Profile
+`BenchmarkCacheHBDBLocalRead` for four seconds and
+`BenchmarkProjectedNornicDiskSelected` and
+`BenchmarkProjectedNornicDiskFull` for 500 scans each. Read the allocation
+profile with `go tool pprof -alloc_space -top <memory-profile>`. The
+process-wide profiles include fixture setup. Benchmark allocation counters
+exclude setup.
+
 ## Reproduce
 
 The machine was Linux amd64 on a Ryzen 5 3600. The benchmark and Redis were

@@ -4,7 +4,7 @@
  */
 
 // Package paxos implements a fixed-membership, replicated HBDB key-value group.
-// Writes submitted at any voter are ordered through a durable Paxos quorum.
+// Writes submitted at any voter are ordered through a Paxos quorum.
 package paxos
 
 import (
@@ -22,8 +22,9 @@ const (
 	// MaxCommandBytes limits the encoded size of an atomic write batch.
 	MaxCommandBytes = 128 << 10
 	// MaxMutations limits the number of entries in one atomic write batch.
-	MaxMutations = 512
-	memberFormat = 1
+	MaxMutations        = 512
+	memberFormat        = 1
+	valueKeyPrefix byte = 1
 )
 
 var (
@@ -112,7 +113,7 @@ func requestKey(id string) []byte {
 }
 
 func valueKey(key []byte) []byte {
-	return append([]byte{1}, key...)
+	return append([]byte{valueKeyPrefix}, key...)
 }
 
 func validKey(key []byte) bool { return len(key) > 0 && len(key) <= 4096 }

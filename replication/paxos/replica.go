@@ -20,14 +20,20 @@ import (
 	badger "github.com/orneryd/hbdb"
 )
 
-// Config identifies a replica and its immutable voting membership. Each
-// replica needs its own persistent HBDB directory and the same group/members.
+// Config identifies a replica and its immutable voting membership. Replicas
+// share a group and member list. Each durable replica uses its own directory.
 type Config struct {
 	Group      string
 	Node       string
 	Members    []string
 	RPCTimeout time.Duration
 	Bootstrap  bool // Set only when provisioning a new group on empty volumes.
+
+	// StorageMode defaults to Durable. All voters in an ephemeral group must
+	// use Ephemeral and have distinct process-lifetime identities.
+	StorageMode StorageMode
+	// EphemeralVoter is required only in Ephemeral mode. Its ID must equal Node.
+	EphemeralVoter *EphemeralVoter
 }
 
 // Transport sends requests to other trusted group members.
@@ -47,44 +53,49 @@ const (
 
 // Request describes one peer operation. Applications use Submit and CatchUp.
 type Request struct {
-	Group   string
-	Members []string
-	From    string
-	Action  Action
-	Slot    uint64
-	Ballot  Ballot
-	Command *Command
+	Ephemeral bool `json:",omitempty"`
+	Group     string
+	Members   []string
+	From      string
+	Action    Action
+	Slot      uint64
+	Ballot    Ballot
+	Command   *Command
 }
 
 // Response reports the result and highest promise for a slot. A fetched
 // command was already chosen and applied by the responding replica.
 type Response struct {
-	Voter    string
-	OK       bool
-	Promise  Ballot
-	Accepted *Accepted
-	Chosen   *Command
+	Ephemeral bool `json:",omitempty"`
+	Voter     string
+	OK        bool
+	Promise   Ballot
+	Accepted  *Accepted
+	Chosen    *Command
 }
 
-// Replica owns one locally persisted copy of an ordered KV group.
+// Replica owns one locally applied copy of an ordered KV group.
 type Replica struct {
 	config    Config
 	db        *badger.DB
 	transport Transport
 	proposal  chan struct{}
-	mu        sync.Mutex // Serializes local vote, counter, and learn transactions.
+	mu        sync.RWMutex // Serializes votes, learning and memory-view publication.
+	memory    map[string][]byte
+	closed    bool // Protects memory reads after Close.
 }
 
-// Open opens a durable replica. The caller provides a trusted transport for
-// fixed membership and must stop serving it before closing the replica.
+// Open opens a fixed-membership replica. The caller provides a trusted
+// transport and stops serving it before closing the replica. Persistent
+// voters retain their original directory. Ephemeral voters use a fresh
+// process identity and empty directory options.
 func Open(options badger.Options, config Config, transport Transport) (*Replica, error) {
 	config.Members = slices.Clone(config.Members)
 	slices.Sort(config.Members)
 	if !validName(config.Group) || !validName(config.Node) ||
 		len(config.Members) < 3 || len(config.Members)%2 == 0 ||
-		!slices.Contains(config.Members, config.Node) || transport == nil ||
-		options.InMemory || options.ReadOnly {
-		return nil, fmt.Errorf("paxos: require a group, local voter, odd membership of at least three, writable disk and transport")
+		!slices.Contains(config.Members, config.Node) || transport == nil || options.ReadOnly {
+		return nil, fmt.Errorf("paxos: require a group, local voter, odd membership of at least three, writable store and transport")
 	}
 	for i, member := range config.Members {
 		if !validName(member) || (i > 0 && config.Members[i-1] == member) {
@@ -94,7 +105,25 @@ func Open(options badger.Options, config Config, transport Transport) (*Replica,
 	if config.RPCTimeout <= 0 {
 		config.RPCTimeout = 300 * time.Millisecond
 	}
-	db, err := badger.Open(options.WithSyncWrites(true))
+	switch config.StorageMode {
+	case Durable, DurableMemoryReads:
+		if options.InMemory || config.EphemeralVoter != nil {
+			return nil, fmt.Errorf("paxos: durable modes require writable disk and a durable voter identity")
+		}
+		options = options.WithSyncWrites(true)
+	case Ephemeral:
+		if config.EphemeralVoter.ID() != config.Node || options.Dir != "" || options.ValueDir != "" {
+			return nil, fmt.Errorf("paxos: ephemeral mode requires a process voter and empty directory options")
+		}
+		if !config.EphemeralVoter.state.used.CompareAndSwap(false, true) {
+			return nil, fmt.Errorf("paxos: ephemeral voter identity has already been opened")
+		}
+		options = options.WithInMemory(true).WithSyncWrites(false)
+		config.Bootstrap = true
+	default:
+		return nil, fmt.Errorf("paxos: unknown storage mode %q", config.StorageMode)
+	}
+	db, err := badger.Open(options)
 	if err != nil {
 		return nil, err
 	}
@@ -130,22 +159,50 @@ func Open(options badger.Options, config Config, transport Transport) (*Replica,
 	}); err != nil {
 		return nil, errors.Join(err, db.Close())
 	}
-	return &Replica{config: config, db: db, transport: transport, proposal: make(chan struct{}, 1)}, nil
+	replica := &Replica{config: config, db: db, transport: transport, proposal: make(chan struct{}, 1)}
+	if config.StorageMode == DurableMemoryReads {
+		replica.memory, err = readMemoryValues(db)
+		if err != nil {
+			return nil, errors.Join(err, db.Close())
+		}
+	}
+	return replica, nil
 }
 
 func validName(value string) bool {
 	return value != "" && len(value) <= 128 && utf8.ValidString(value) && !strings.ContainsAny(value, " \t\r\n/")
 }
 
-// Close releases the local replica files. Stop application calls and the
-// peer server before closing.
-func (r *Replica) Close() error { return r.db.Close() }
+// Close releases the local replica. Stop application calls and the peer
+// server before closing.
+func (r *Replica) Close() error {
+	if r.memory == nil {
+		return r.db.Close()
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.closed = true
+	clear(r.memory)
+	return r.db.Close()
+}
 
 // Get reads one key at the replica's locally applied revision. It may be
 // stale across replicas. Call Submit with an empty batch before a fenced read.
 func (r *Replica) Get(key []byte) ([]byte, error) {
 	if !validKey(key) {
 		return nil, fmt.Errorf("paxos: invalid key")
+	}
+	if r.memory != nil {
+		r.mu.RLock()
+		defer r.mu.RUnlock()
+		if r.closed {
+			return nil, badger.ErrDBClosed
+		}
+		value, exists := r.memory[string(key)]
+		if !exists {
+			return nil, ErrNotFound
+		}
+		return slices.Clone(value), nil
 	}
 	var value []byte
 	err := r.db.View(func(txn *badger.Txn) error {
@@ -211,11 +268,13 @@ func (r *Replica) ballot(after Ballot) (Ballot, error) {
 func (r *Replica) Handle(request Request) (Response, error) {
 	response, err := r.handle(request)
 	response.Voter = r.config.Node
+	response.Ephemeral = r.config.StorageMode == Ephemeral
 	return response, err
 }
 
 func (r *Replica) handle(request Request) (Response, error) {
-	if request.Group != r.config.Group || !slices.Equal(request.Members, r.config.Members) ||
+	if request.Ephemeral != (r.config.StorageMode == Ephemeral) ||
+		request.Group != r.config.Group || !slices.Equal(request.Members, r.config.Members) ||
 		request.Slot == 0 || !slices.Contains(r.config.Members, request.From) {
 		return Response{}, fmt.Errorf("paxos: invalid group, sender or slot")
 	}
@@ -295,7 +354,8 @@ func (r *Replica) vote(request Request) (Response, error) {
 func (r *Replica) learn(slot uint64, command Command) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.db.Update(func(txn *badger.Txn) error {
+	var updated bool
+	err := r.db.Update(func(txn *badger.Txn) error {
 		position, _, err := read[uint64](txn, appliedKey)
 		if err != nil {
 			return err
@@ -319,6 +379,7 @@ func (r *Replica) learn(slot uint64, command Command) error {
 			return err
 		}
 		if !exists {
+			updated = true
 			for _, mutation := range command.Mutations {
 				if mutation.Delete {
 					err = txn.Delete(valueKey(mutation.Key))
@@ -341,16 +402,28 @@ func (r *Replica) learn(slot uint64, command Command) error {
 		}
 		return write(txn, appliedKey, slot)
 	})
+	if err == nil && updated && r.memory != nil {
+		for _, mutation := range command.Mutations {
+			key := string(mutation.Key)
+			if mutation.Delete {
+				delete(r.memory, key)
+			} else {
+				r.memory[key] = slices.Clone(mutation.Value)
+			}
+		}
+	}
+	return err
 }
 
 func (r *Replica) exchange(ctx context.Context, peer string, request Request) (Response, error) {
 	request.From, request.Group, request.Members = r.config.Node, r.config.Group, slices.Clone(r.config.Members)
+	request.Ephemeral = r.config.StorageMode == Ephemeral
 	if peer == r.config.Node {
 		return r.Handle(request)
 	}
 	response, err := r.transport.Exchange(ctx, peer, request)
-	if err == nil && response.Voter != peer {
-		return Response{}, fmt.Errorf("paxos: peer %q identified as %q", peer, response.Voter)
+	if err == nil && (response.Voter != peer || response.Ephemeral != request.Ephemeral) {
+		return Response{}, fmt.Errorf("paxos: peer %q reported a different voter identity or storage mode", peer)
 	}
 	return response, err
 }

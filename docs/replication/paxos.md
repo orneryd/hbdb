@@ -2,9 +2,59 @@
 
 Use `github.com/orneryd/hbdb/replication/paxos` when several application
 instances must accept writes into one ordered key-value group. Each instance
-embeds HBDB and opens a private persistent replica. The default HBDB open,
+embeds HBDB and opens a private replica. The default HBDB open,
 transaction, and iterator APIs continue to operate locally. NornicDB’s
 existing cluster flags and modes continue to select its current runtime.
+
+## Choose a storage mode
+
+| `paxos.Config.StorageMode` | Use it when | Restart and resource behavior |
+| --- | --- | --- |
+| `paxos.Durable` (default) | Values need to survive crashes, and you want HBDB to manage read caching. | Each voter persists its consensus state and values. Reopen on the same directory, then catch up. |
+| `paxos.DurableMemoryReads` | You need memory-backed local reads and the value population fits in each voter’s RAM. | Votes, decisions, and values stay on disk as in durable mode. Startup rebuilds a local value map. Writes still pay the durable quorum cost. |
+| `paxos.Ephemeral` | The application can regenerate cache values and can rebuild the whole cache after voter loss exhausts the quorum. | Votes and values live in memory. Survivors continue while a majority of the original processes remains alive. A restarted voter cannot rejoin that cohort. Start a new empty group when replacing it. |
+
+Both durable modes can use the same on-disk format and peer protocol. Set
+`StorageMode: paxos.DurableMemoryReads` in the deployment example to enable the
+memory view. Reads remain local at the applied revision. Use the existing
+read-barrier operation when you need a fresh position. The memory view keeps
+an additional copy of live values and returns detached values to callers.
+
+Ephemeral mode is for disposable application data. The group retains its
+ordered decision log and request receipts in memory, in addition to live
+values. Budget memory for all of that state and rotate the group with a
+bounded workload. Implement expiration and eviction in the application using
+replicated deletes.
+
+### Start an ephemeral cohort
+
+Create a process-local voter in each instance. Exchange the generated IDs
+through authenticated deployment discovery before opening any replica.
+`members` must contain all the same IDs on each instance, and `transport`
+must authorize those IDs for this cohort.
+
+```go
+voter := paxos.NewEphemeralVoter()
+// Exchange voter.ID() with the other running instances.
+replica, err := paxos.Open(hbdb.DefaultOptions(""), paxos.Config{
+    Group:          cohortName,
+    Node:           voter.ID(),
+    Members:        members,
+    StorageMode:    paxos.Ephemeral,
+    EphemeralVoter: voter,
+}, transport)
+if err != nil {
+    return err
+}
+defer replica.Close()
+```
+
+Keep the voter handle in its original process. Each handle can open only one
+replica. A process restart generates a new ID and cannot recover the old
+member’s votes. Keep serving the existing cohort while it has a majority.
+When replacing the cohort, stop routing to the previous group, use a fresh
+group name, distribute the new IDs, and repopulate the empty cache. Keep
+ephemeral and durable groups separate.
 
 ## What runs on each node
 
@@ -17,13 +67,14 @@ flowchart TB
     A <-->|Authenticated peer RPC| B
     B <-->|Authenticated peer RPC| C
     A <-->|Authenticated peer RPC| C
-    A --> AD["Private durable volume A"]
-    B --> BD["Private durable volume B"]
-    C --> CD["Private durable volume C"]
+    A --> AD["Local state A"]
+    B --> BD["Local state B"]
+    C --> CD["Local state C"]
 ```
 
 Any replica can propose a write. Each slot runs a prepare round and an accept
-round. Majority intersection preserves already accepted values during a
+round. The sequence below shows durable mode. Ephemeral voters retain their
+promises and accepted values in process memory. Majority intersection preserves already accepted values during a
 retry. A losing proposer adopts the highest-ballot value it learns about,
 applies that slot, and tries the next slot for its own request. A slot becomes
 visible in order when the replica atomically records its applied position and
@@ -50,7 +101,7 @@ sequenceDiagram
     C->>A: Fetch missing decided slots after restart
 ```
 
-## Provision a three-voter group
+## Provision a durable three-voter group
 
 1. Pick one immutable group name, for example `customer-kv-v1`, and voter IDs
    `a`, `b`, and `c`. Configure the identical membership on all three nodes.

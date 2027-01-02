@@ -232,3 +232,128 @@ func TestBatchLimitsKeepAllVotersAbleToApply(t *testing.T) {
 		require.Equal(t, mutation.Value, value)
 	}
 }
+
+func TestDurableMemoryReadsRebuildAndCatchUp(t *testing.T) {
+	cluster := newCluster(t)
+	primary := cluster.start(t, "a")
+	cluster.start(t, "b")
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+
+	options := badger.DefaultOptions(filepath.Join(cluster.directory, "c")).WithLogger(nil)
+	config := Config{
+		Group: "cluster", Node: "c", Members: voters,
+		Bootstrap: true, StorageMode: DurableMemoryReads,
+	}
+	open := func() *Replica {
+		reader, err := Open(options, config, cluster.network)
+		require.NoError(t, err)
+		cluster.network.mu.Lock()
+		cluster.network.replicas["c"] = reader
+		cluster.network.mu.Unlock()
+		return reader
+	}
+	reader := open()
+	t.Cleanup(func() { cluster.network.remove(t, "c") })
+
+	_, err := primary.Submit(ctx, put("retained", "durable"))
+	require.NoError(t, err)
+	_, err = primary.Submit(ctx, put("removed", "temporary"))
+	require.NoError(t, err)
+	_, err = reader.CatchUp(ctx)
+	require.NoError(t, err)
+
+	value, err := reader.Get([]byte("retained"))
+	require.NoError(t, err)
+	value[0] = 'x'
+	actual, err := reader.Get([]byte("retained"))
+	require.NoError(t, err)
+	require.Equal(t, "durable", string(actual))
+
+	cluster.network.remove(t, "c")
+	_, err = reader.Get([]byte("retained"))
+	require.ErrorIs(t, err, badger.ErrDBClosed)
+	slot, err := primary.Submit(ctx, Command{ID: "delete-removed", Mutations: []Mutation{{Key: []byte("removed"), Delete: true}}})
+	require.NoError(t, err)
+
+	config.Bootstrap = false
+	reader = open()
+	actual, err = reader.Get([]byte("retained"))
+	require.NoError(t, err)
+	require.Equal(t, "durable", string(actual))
+	revision, err := reader.CatchUp(ctx)
+	require.NoError(t, err)
+	require.Equal(t, slot, revision)
+	_, err = reader.Get([]byte("removed"))
+	require.ErrorIs(t, err, ErrNotFound)
+}
+
+func TestEphemeralReplicasUseFreshProcessMembership(t *testing.T) {
+	cluster := newCluster(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+
+	newGroup := func() ([]*EphemeralVoter, []string) {
+		members := []*EphemeralVoter{NewEphemeralVoter(), NewEphemeralVoter(), NewEphemeralVoter()}
+		ids := []string{members[0].ID(), members[1].ID(), members[2].ID()}
+		return members, ids
+	}
+	options := badger.DefaultOptions("").WithLogger(nil)
+	open := func(voter *EphemeralVoter, members []string) *Replica {
+		r, err := Open(options, Config{
+			Group: "cache", Node: voter.ID(), Members: members,
+			StorageMode: Ephemeral, EphemeralVoter: voter,
+		}, cluster.network)
+		require.NoError(t, err)
+		cluster.network.mu.Lock()
+		cluster.network.replicas[voter.ID()] = r
+		cluster.network.mu.Unlock()
+		t.Cleanup(func() { cluster.network.remove(t, voter.ID()) })
+		return r
+	}
+
+	voters, ids := newGroup()
+	a, b := open(voters[0], ids), open(voters[1], ids)
+	open(voters[2], ids)
+	_, err := a.Submit(ctx, put("session", "cached"))
+	require.NoError(t, err)
+	cluster.network.remove(t, ids[0])
+	_, err = b.Submit(ctx, put("after-loss", "survived in RAM"))
+	require.NoError(t, err)
+	value, err := b.Get([]byte("session"))
+	require.NoError(t, err)
+	require.Equal(t, "cached", string(value))
+
+	copyOfLostVoter := *voters[0]
+	_, err = Open(options, Config{
+		Group: "cache", Node: copyOfLostVoter.ID(), Members: ids,
+		StorageMode: Ephemeral, EphemeralVoter: &copyOfLostVoter,
+	}, cluster.network)
+	require.ErrorContains(t, err, "already been opened")
+
+	_, err = b.Handle(Request{Group: "cache", Members: b.config.Members, From: ids[2], Action: Fetch, Slot: 1})
+	require.ErrorContains(t, err, "invalid group")
+
+	cluster.network.remove(t, ids[2])
+	minority, stop := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer stop()
+	_, err = b.Submit(minority, put("minority", "must not commit"))
+	require.ErrorIs(t, err, ErrUnknownOutcome)
+	_, err = b.Get([]byte("minority"))
+	require.ErrorIs(t, err, ErrNotFound)
+
+	for _, id := range ids {
+		cluster.network.remove(t, id)
+	}
+	freshVoters, freshIDs := newGroup()
+	for _, voter := range freshVoters {
+		require.NotContains(t, ids, voter.ID())
+	}
+	fresh := open(freshVoters[0], freshIDs)
+	open(freshVoters[1], freshIDs)
+	open(freshVoters[2], freshIDs)
+	_, err = fresh.Get([]byte("session"))
+	require.ErrorIs(t, err, ErrNotFound)
+	_, err = fresh.Submit(ctx, put("fresh", "new cohort"))
+	require.NoError(t, err)
+}

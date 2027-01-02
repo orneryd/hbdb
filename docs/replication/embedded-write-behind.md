@@ -268,3 +268,16 @@ authenticated operator can record independently verified power-off in the
 server's audit log. Promotion still requires the verified graph and schema cut.
 Raft reports its configured local majority and election state. Sharding shows
 NornicDB composite database routes and constituent telemetry.
+
+### Standby-only recovery qualification
+
+The Linux disk-loss probes recovered eight acknowledged graph writes on the
+standby in each mode with write-behind enabled. Both standbys lacked a
+uniqueness constraint accepted by the primary. Both refused promotion.
+[Raw observations](ac30-standby-only-results.jsonl)
+
+The consumer now persists a local fence in its graph directory and refuses
+startup if that directory is fenced. An eligible promotion needs both a
+verified graph-and-schema checkpoint and independent proof of lost write
+authority. The [standby-only recovery contract](https://github.com/orneryd/NornicDB/blob/5d24f6fbe6c49612ee7e98c0f980fb839bc6094d/openspec/changes/distribution-control-plane/standby-only-recovery.md)
+describes the native schema, checkpoint and rejoin work that remains.

@@ -6,6 +6,8 @@ embeds HBDB and opens a private replica. The default HBDB open,
 transaction, and iterator APIs continue to operate locally. NornicDB’s
 existing cluster flags and modes continue to select its current runtime.
 
+[Redis and HBDB cache measurements](../performance/redis-cache-comparison.md)
+
 ## Choose a storage mode
 
 | `paxos.Config.StorageMode` | Use it when | Restart and resource behavior |
